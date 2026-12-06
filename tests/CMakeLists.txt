@@ -762,6 +762,7 @@ set(APP_SOURCES
 
 add_executable(test_app
     test_app.cpp
+    ${SRC_DIR}/io/config_writer.cpp
     ${APP_SOURCES}
 )
 target_include_directories(test_app PRIVATE ${SRC_DIR} ${eigen_INCLUDE_DIR} ${fsc_INCLUDE_DIR} ${highfive_INCLUDE_DIR})

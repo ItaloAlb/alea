@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -55,6 +56,38 @@ namespace alea {
 // blocks of SlaterDeterminant.  Per walker: D, A (n² each), ∂D and ∂²D
 // (n²·dim each) per block, and cos/sin(k·r) of every block particle for the
 // cosine part of φ.
+//
+// ── Localized pair orbital (optional) ──────────────────────────────────────
+// With a Localization the entry is a two-argument orbital,
+//
+//   Φ(e, h) = φ(e − h) B(e, h),   B(e, h) = ε + Σ_I a_I(e) b_I(h),
+//   a_I(e) = exp(−α_e |e − R_I|²),   b_I(h) = exp(−α_h |h − R_I|²),
+//
+// over the M_b sites R_I of the block, differences folded to the minimum
+// image.  Limits: ε = 0, φ = const, N = M gives det[A Bᵀ] = det A det B
+// (Cauchy–Binet), the crystal of two Gaussian Slater determinants on the same
+// sites; N < M at ε = 0 is a sum over N-site subsets (delocalized vacancies);
+// N > M needs ε > 0 (rank A Bᵀ ≤ M); ε → ∞ gives ε^N det φ, the plain pairing
+// determinant.  Completing the square, a_I b_I localizes the pair centre of
+// mass (α_e e + α_h h)/(α_e + α_h) on R_I.
+//
+// Spatial derivatives, per direction d (row e, column h; ∂ of φ is wrt Δ):
+//   ∂_e Φ = ∂φ B + φ B_e,          ∂²_e Φ = ∂²φ B + 2 ∂φ B_e + φ B_ee,
+//   ∂_h Φ = −∂φ B + φ B_h,         ∂²_h Φ = ∂²φ B − 2 ∂φ B_h + φ B_hh,
+//   B_e = Σ ∂a_I b_I,  B_ee = Σ ∂²a_I b_I,  B_h = Σ a_I ∂b_I,  B_hh = Σ a_I ∂²b_I,
+//   ∂_d a = −2α x_d a,  ∂²_d a = (4α² x_d² − 2α) a,  x = e − R_I folded.
+// Since ∂_h Φ ≠ −∂_e Φ, the column derivatives are stored separately
+// (gc_, lc_) instead of the row-owner sign of the plain determinant.
+// Parameter derivatives: ∂Φ/∂θ_φ = (∂φ/∂θ_φ) B, ∂Φ/∂ε = φ, and
+//   ∂Φ/∂α_e = φ Σ c_I b_I,   c_I = −|x_I|² a_I,
+//   ∂_d c = −2 x_d a + 2α |x|² x_d a,
+//   ∂²_d c = −2a + 8α x_d² a + |x|² (2α − 4α² x_d²) a,
+// (α_h alike with the column), each spread over ∂_e, ∂²_e, ∂_h, ∂²_h by the
+// same product rule with B replaced by its derivative.
+// The minimum-image fold neglects images down to exp(−α R_ws²) of the peak;
+// widths with more than kMaxSiteTail there are refused (an optimizer step is
+// clamped there through Parameter::lower_bound), so the condensate limit is
+// reached through ε, not α → 0.  Localized blocks have no unpaired orbitals.
 class PairingDeterminant final : public WavefunctionComponent {
 public:
     struct Block {
@@ -63,12 +96,25 @@ public:
         std::unique_ptr<OrbitalSet> unpaired;   // |N_rows − N_columns| orbitals, or null
     };
 
-    // params: [p_0 … p_{S−1}, c_0, c_2 … c_M, L] of `orbital`.  Throws
-    // std::invalid_argument when a block is unbalanced without the matching
-    // unpaired orbitals, a group appears in two blocks, or the parameter
-    // count does not match the orbital.
+    // Sites of the localized orbital, one list per block.
+    struct Localization {
+        std::vector<std::vector<double>> sites;   // [block][M_b * dim] site R_I at [I*dim + d]
+        double fold_radius = 0.0;                 // R_ws of the periodic cell (0: open)
+    };
+
+    // Largest neglected minimum-image tail exp(−α R_ws²) of a site Gaussian,
+    // the tolerance of NosanowJastrow::kMaxFoldedTail.
+    static constexpr double kMaxSiteTail = 1e-6;
+
+    // params: [p_0 … p_{S−1}, c_0, c_2 … c_M, L] of `orbital`, then
+    // [α_e, α_h, ε] with a Localization.  Throws std::invalid_argument when a
+    // block is unbalanced without the matching unpaired orbitals, a group
+    // appears in two blocks, the parameter count does not match, or a
+    // localized block is unbalanced, has no sites, or has more rows than
+    // sites with ε that may reach 0.
     PairingDeterminant(PairOrbital orbital, std::vector<Block> blocks,
-                       std::vector<Parameter> params);
+                       std::vector<Parameter> params,
+                       std::optional<Localization> localization = std::nullopt);
     PairingDeterminant(const PairingDeterminant& other);
     PairingDeterminant& operator=(const PairingDeterminant&) = delete;
 
@@ -90,15 +136,19 @@ public:
     [[nodiscard]] bool is_nodal() const override { return true; }
 
     // A row particle r and a column particle c of one block, shifted by the
-    // same s: D changes by a row and a column, D″ = D + e_r xᵀ + y e_cᵀ, and
-    // the corner φ(r_r + s − r_c − s) is unchanged, so x_c = y_r = 0.  By the
-    // matrix determinant lemma, with A = D⁻¹ (A[c][a] = (D⁻¹)_{ca}),
+    // same s: D changes by a row and a column, D″ = D + e_r xᵀ + y e_cᵀ.  x⁰,
+    // y⁰ are the changes of the full row and column when each particle moves
+    // alone (corner included, at the other particle's old position), and κ is
+    // the true change of the corner, Φ(r_r + s, r_c + s) − D_rc.  Giving the
+    // corner to x, x = x⁰ − x̃_c e_c with x̃_c = x⁰_c − κ, and y = y⁰ − y⁰_r e_r.
+    // By the matrix determinant lemma, with A = D⁻¹ (A[c][a] = (D⁻¹)_{ca}),
     //   det D″/det D = (1 + xᵀA e_r)(1 + e_cᵀA y) − (xᵀA y)(e_cᵀA e_r),
-    // computed from the full new row and column x⁰, y⁰ (corner included) as
-    //   xᵀA e_r = (R_r − 1) − x⁰_c A_cr,   e_cᵀA y = (R_c − 1) − y⁰_r A_cr,
-    //   xᵀA y = (x⁰ᵀA)·y⁰ − y⁰_r (R_r − 1) − x⁰_c (R_c − 1) + x⁰_c y⁰_r A_cr,
+    //   xᵀA e_r = (R_r − 1) − x̃_c A_cr,   e_cᵀA y = (R_c − 1) − y⁰_r A_cr,
+    //   xᵀA y = (x⁰ᵀA)·y⁰ − y⁰_r (R_r − 1) − x̃_c (R_c − 1) + x̃_c y⁰_r A_cr,
     // R the one-particle ratios (Harville, Matrix Algebra From a Statistician's
-    // Perspective (1997), Thm. 18.1.1).  O(n²) per particle, O(n) per pair.
+    // Perspective (1997), Thm. 18.1.1).  For φ(r_r − r_c) the corner does not
+    // change (κ = 0, x̃_c = x⁰_c); the site factor B changes it.  O(n²) per
+    // particle, O(n) per pair (+ O(M + n_k) for κ when localized).
     // Particles in different blocks (or none) multiply their one-particle
     // ratios; two of the same side of one block are refused.
     [[nodiscard]] bool supports_shifted_pairs() const override { return true; }
@@ -117,8 +167,11 @@ public:
     // else takes it past (as DrummondJastrow::bound_cutoff).
     void bound_cutoff(double max_cutoff) noexcept {
         max_cutoff_ = max_cutoff;
-        if (orbital_.has_polynomial()) params_.back().upper_bound = max_cutoff;   // [p, c, L]
+        // [p, c, L] then [α_e, α_h, ε] when localized: L is the last orbital one.
+        if (orbital_.has_polynomial()) params_[n_orbital_params_ - 1].upper_bound = max_cutoff;
     }
+
+    [[nodiscard]] bool is_localized() const noexcept { return localized_; }
 
     // ∂ log|ψ|/∂θ = Σ_b Tr(A_b ∂D_b/∂θ).
     void compute_parameter_derivatives(const WalkerSet& batch,
@@ -172,6 +225,53 @@ private:
     // cos/sin(k_i·x) for every half-space k_i of the orbital.
     void trig(const double* x, double* c, double* s) const noexcept;
 
+    // ── Localized orbital ──
+    // Site sums of one entry: B and its derivatives wrt the row (e) and the
+    // column (h) particle, per direction.
+    struct SiteSums {
+        double b = 0.0;
+        double be[3] = {0.0, 0.0, 0.0}, bee[3] = {0.0, 0.0, 0.0};
+        double bh[3] = {0.0, 0.0, 0.0}, bhh[3] = {0.0, 0.0, 0.0};
+    };
+    // Gaussians of one particle at x against the M sites of block b, layout
+    // v [M], g and l [dim * M] (direction d at d*M + I).  With cv/cg/cl, also
+    // c_I = ∂a_I/∂α = −|x_I|² a_I and its spatial derivatives.  g, l, cv,
+    // cg, cl may be null.
+    void site_gaussians(const SimulationCell& cell, std::size_t b, const double* x,
+                        double alpha, double* v, double* g, double* l, double* cv,
+                        double* cg, double* cl) const;
+    // Σ over the M sites: B = eps + Σ r_v s_v, B_e = Σ r_g s_v, B_ee = Σ r_l s_v,
+    // B_h = Σ r_v s_g, B_hh = Σ r_v s_l (r: row arrays, s: column arrays;
+    // null derivative arrays leave their sums at 0).
+    [[nodiscard]] SiteSums site_sums(std::size_t M, double eps, const double* r_v,
+                                     const double* r_g, const double* r_l, const double* s_v,
+                                     const double* s_g, const double* s_l) const noexcept;
+    // Φ = f B and its row/column derivatives from f, ∂f, ∂²f (wrt Δ) and B's
+    // sums; any output pointer may be null.
+    void combine(double f, const double* df, const double* d2f, const SiteSums& s,
+                 double* value, double* grad_e, double* lap_e, double* grad_h,
+                 double* lap_h) const noexcept;
+    // Committed site values of particle `slot` of block b (rows first, then
+    // columns), walker w: [M_b].
+    [[nodiscard]] double* site_values(std::size_t b, std::size_t w, std::size_t slot) noexcept {
+        return site_v_[b].data() + (w * (shape_[b].n_rows + shape_[b].n_columns) + slot) *
+                                       n_sites_[b];
+    }
+    [[nodiscard]] const double* site_values(std::size_t b, std::size_t w,
+                                            std::size_t slot) const noexcept {
+        return site_v_[b].data() + (w * (shape_[b].n_rows + shape_[b].n_columns) + slot) *
+                                       n_sites_[b];
+    }
+    // Σ_I w_I ∂_d s_I and Σ_I w_I ∂²_d s_I for the Gaussians s_I of a particle
+    // at x with width alpha, from its committed values s_v (no exp): the
+    // other side of an entry after a move.
+    void weighted_site_derivatives(const SimulationCell& cell, std::size_t b, const double* x,
+                                   double alpha, const double* s_v, const double* weight,
+                                   double* grad, double* lap) const;
+    [[nodiscard]] double alpha_e() const noexcept { return params_[n_orbital_params_].value; }
+    [[nodiscard]] double alpha_h() const noexcept { return params_[n_orbital_params_ + 1].value; }
+    [[nodiscard]] double epsilon() const noexcept { return params_[n_orbital_params_ + 2].value; }
+
     // Pivoted LU of D_b for walker w into A_b; returns log|det D_b|.
     double rebuild_inverse(std::size_t b, std::size_t w);
 
@@ -182,6 +282,17 @@ private:
                            std::size_t moved);
 
     void size_state(std::size_t nw, std::size_t np, std::size_t dim);
+    void size_pending();
+
+    // Localized, accepted move of row (or column) particle `line` of block b,
+    // walker w: the partners' derivatives of its new line and the committed
+    // Gaussians (see the .cpp).
+    void localized_line_update(const WalkerSet& batch, std::size_t b, std::size_t w, bool row,
+                               std::size_t line);
+    // compute_parameter_gradient_derivatives of the localized orbital.
+    void localized_parameter_gradient_derivatives(const WalkerSet& batch,
+                                                  std::span<double> dgrad,
+                                                  std::span<double> dlap) const;
 
     // Per-walker offsets.
     [[nodiscard]] std::size_t mat(std::size_t b, std::size_t w) const noexcept {
@@ -192,7 +303,17 @@ private:
     std::vector<Block>     blocks_;
     std::vector<Shape>     shape_;
     std::vector<Parameter> params_;
+    std::size_t            n_orbital_params_ = 0;   // [p, c, L]; [α_e, α_h, ε] follow
     double max_cutoff_ = std::numeric_limits<double>::infinity();
+
+    // Localization (all empty when not localized).
+    bool                             localized_ = false;
+    std::vector<std::vector<double>> sites_;     // [block][M_b * dim]
+    std::vector<std::size_t>         n_sites_;   // [block] M_b
+    std::size_t                      m_max_ = 0;
+    double                           fold_radius_ = 0.0;
+    // Smallest width: −ln(kMaxSiteTail)/R_ws² under PBC, 0 in an open cell.
+    double                           alpha_floor_ = 0.0;
 
     std::size_t nw_ = 0, np_ = 0, dim_ = 0, n_max_ = 0, n_k_ = 0, n_slots_ = 0;
     std::vector<std::size_t> slot_;   // [np] cos/sin table slot of particle, or npos
@@ -205,6 +326,10 @@ private:
     std::vector<std::vector<double>> log_;    // [nw]                log|det D_b|
     std::vector<std::vector<int>>    updates_;// [nw]                Sherman–Morrison count
     std::vector<double> cos_, sin_;           // [nw * n_slots * n_k]
+    // Localized only, per block:
+    std::vector<std::vector<double>> gc_;     // [nw * n * n * dim]  ∂_d D[a][c] wrt column c
+    std::vector<std::vector<double>> lc_;     // [nw * n * n * dim]  ∂²_d D[a][c] wrt column c
+    std::vector<std::vector<double>> site_v_; // [nw * (n_rows + n_cols) * M]  a_I of rows, b_I of columns
 
     // Pending proposal (one moving particle), per walker.
     std::vector<double> pend_v_;     // [nw * n_max]        new line values
@@ -216,6 +341,20 @@ private:
     std::vector<double> work_;       // [nw * n_max]        Sherman–Morrison vector
     std::vector<double> line_;       // [nw * n_max]        copy of the old inverse line
 
+    // Localized proposal, per walker: the moving particle's Gaussians and, per
+    // entry of its line, φ, ∂φ, ∂²φ and B (apply_move needs them for the other
+    // side's derivatives).
+    std::vector<double> pend_site_v_;   // [nw * M_max]
+    std::vector<double> pend_site_g_;   // [nw * dim * M_max]
+    std::vector<double> pend_site_l_;   // [nw * dim * M_max]
+    std::vector<double> pend_phi_;      // [nw * n_max]
+    std::vector<double> pend_dphi_;     // [nw * n_max * dim]
+    std::vector<double> pend_d2phi_;    // [nw * n_max * dim]
+    std::vector<double> pend_b_;        // [nw * n_max]
+    // evaluate_batch scratch (one walker at a time): Gaussians and their
+    // derivatives of every particle of a block, [(n_rows + n_cols) * (1 + 2 dim) * M_max].
+    std::vector<double> eval_site_;
+
     // Unpaired-orbital scratch at one particle, walker-fastest (OrbitalSet layout).
     std::vector<double> unp_v_, unp_g_, unp_l_;
 
@@ -225,6 +364,7 @@ private:
     std::vector<double> shift_delta_;   // [(t * nw + w) * n_max]    new line − old line
     std::vector<double> shift_xa_;      // [(t * nw + w) * n_max]    x⁰ᵀA (row particles)
     std::vector<double> shift_ratio_;   // [t * nw + w]              one-particle ratio R
+    std::vector<double> shift_site_;    // [(t * nw + w) * M_max]    Gaussians at r + s (localized)
 };
 
 }  // namespace alea

@@ -394,6 +394,39 @@ TEST_CASE("snapshot writes the optimised pairing orbital back", "[config_writer]
     CHECK(ps.shells == 2);
 }
 
+TEST_CASE("snapshot writes the optimised localization of a pairing orbital back",
+          "[config_writer][pairing]") {
+    // [p.., c_0, c_2..c_M, L, alpha_e, alpha_h, epsilon]: the last three go to
+    // `localization`, the rest to the orbital as without it.  All of them set
+    // the nodes.
+    TempDir tmp("pairing_localized");
+    const fs::path src = tmp.path / "eh.yaml";
+    std::ofstream(src) << R"(wavefunction:
+  - pairing:
+      blocks: [{ rows: e, columns: h, sites: triangular }]
+      orbital: { shells: 1, poly_order: 2, cutoff: 3.0, params: [1.0, 1.0, 0.0] }
+      localization: { alpha_e: 0.5, alpha_h: 0.5, epsilon: 0.0, epsilon_min: 0.0,
+                      is_fixed: [false, false, false] }
+)";
+    const fs::path run_dir = tmp.path / "run";
+    fs::create_directories(run_dir);
+    alea::io::write_config_snapshot(src.string(),
+                                    {{1.0, 0.75, -0.125, 2.5, 0.625, 0.375, 0.0625}}, run_dir, 5);
+    const auto cfg = alea::io::parse_config_file((run_dir / "eh.yaml").string());
+    const auto& ps = std::get<alea::io::PairingSpec>(cfg.wavefunction[0]);
+    REQUIRE(ps.params.size() == 3);
+    CHECK(ps.params[1] == 0.75);
+    CHECK(ps.params[2] == -0.125);
+    CHECK(ps.cutoff == 2.5);
+    REQUIRE(ps.localization.has_value());
+    CHECK(ps.localization->alpha_e == 0.625);
+    CHECK(ps.localization->alpha_h == 0.375);
+    CHECK(ps.localization->epsilon == 0.0625);
+    CHECK(ps.localization->epsilon_min == 0.0);
+    CHECK(ps.localization->is_fixed == std::vector<bool>{false, false, false});
+    CHECK(ps.blocks[0].sites == "triangular");
+}
+
 TEST_CASE("snapshot writes an optimised nosanow width back", "[config_writer][nosanow]") {
     TempDir tmp("nosanow");
     const fs::path src = tmp.path / "solid.yaml";

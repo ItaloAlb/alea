@@ -303,6 +303,66 @@ $\varphi$ (a tightly bound pair, $L$ far below the cell) would otherwise vanish
 for nearly every row–column pair of a uniform start, and the determinant would
 start at zero.
 
+**Localization.** A `localization:` map multiplies the pair orbital by a site
+factor, so the entry depends on both particles and not only on their
+separation:
+
+$$\Phi(\mathbf e, \mathbf h) = \varphi(\mathbf e - \mathbf h)
+\Big[\varepsilon + \sum_{I=1}^{M} e^{-\alpha_e|\mathbf e - \mathbf R_I|^2}
+e^{-\alpha_h|\mathbf h - \mathbf R_I|^2}\Big],$$
+
+with $\mathbf e$ a row particle, $\mathbf h$ a column particle, the
+$\mathbf R_I$ the sites of the block, and every difference folded to the
+minimum image. The product of the two Gaussians localizes the pair's centre of
+mass $(\alpha_e\mathbf e + \alpha_h\mathbf h)/(\alpha_e+\alpha_h)$ on a site,
+and $\varepsilon$ weighs a site-free channel. The limits:
+
+| Setting | $\psi$ reduces to |
+|---|---|
+| $\varepsilon = 0$, $\varphi$ constant, $N = M$ | $\det[a_I(\mathbf e_i)]\det[b_I(\mathbf h_j)]$ (Cauchy–Binet): the crystal of two Gaussian `slater` determinants on the same sites |
+| $\varepsilon = 0$, $N < M$ | a sum over the $N$-site subsets: a crystal with delocalized pair vacancies |
+| $\varepsilon = 0$, $N > M$ | zero identically (the matrix has rank at most $M$), so $\varepsilon$ needs a floor > 0 |
+| $\varepsilon \to \infty$ | $\varepsilon^N \det\varphi(\mathbf e_i - \mathbf h_j)$, the plain pairing determinant |
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `blocks[].sites` | `triangular` | — (required with `localization`) | Sites of the block, on a triangular lattice commensurate with a hexagonal periodic 2D cell; refused without `localization` |
+| `blocks[].n_sites` | int | rows of the block | $M_b$. All blocks of the item share one lattice of $\sum_b M_b$ sites (a Loeschian number), block $b$ taking the next $M_b$ of them, as a `slater` crystal splits its sites between spins |
+| `localization.alpha_e`, `alpha_h` | float > 0 | — (required) | Gaussian widths of the row and column particles |
+| `localization.epsilon` | float ≥ `epsilon_min` | `0` | $\varepsilon$ |
+| `localization.epsilon_min` | float ≥ 0 | `0` | Smallest $\varepsilon$ the optimizer may reach; must be > 0 when a block has more rows than sites |
+| `localization.is_fixed` | list of 3 bool | all fixed | `[alpha_e, alpha_h, epsilon]`; they move the nodes, so they are optimized only when freed |
+
+The three parameters follow the orbital's, in the order
+`[p, c, L, alpha_e, alpha_h, epsilon]`, and are optimized in the `nodal` scope.
+$\varepsilon$ steps additively and is clamped at `epsilon_min`, so it can sit at
+0 and leave it. The widths step multiplicatively (they stay positive) and are
+clamped at $-\ln(10^{-6})/R_\text{ws}^2$, $R_\text{ws}$ the Wigner–Seitz
+inradius: the minimum-image fold neglects the periodic images of a Gaussian down
+to $e^{-\alpha R_\text{ws}^2}$ of its peak, so a broader Gaussian is refused.
+Delocalization is therefore reached through $\varepsilon$, not through
+$\alpha \to 0$; in small cells the floor is far from flat (at $N = M = 16$ the
+site factor stays modulated by about 15%).
+
+Localization is refused together with `backflow`, with `unpaired` orbitals,
+and for blocks with more rows than columns. Row $j$ of a block starts on the
+block's site $j$, jittered by $1/\sqrt{4\alpha_e}$, as the particles of a
+crystal determinant do; column $j$ then starts next to row $j$ by the rule
+above, so the pair also starts inside a compact $\varphi$. Each
+walker stores, per block, the column derivatives of the matrix
+($2 n^2 d$ doubles) and the site Gaussians of its particles
+($(N_\text{rows} + N_\text{columns}) M$), on top of the plain determinant's
+$n^2(2 + 2d)$: for $N = M = 100$ in 2D, about 0.5 MB more per walker.
+
+```yaml
+- pairing:
+    blocks: [{ rows: e, columns: h, sites: triangular }]
+    orbital: { shells: 2, poly_order: 2, params: [1.0, 0.2, 1.0, 0.0],
+               is_fixed: [false, false, true, false] }
+    localization: { alpha_e: 2.0, alpha_h: 2.0, epsilon: 0.0,
+                    is_fixed: [false, false, false] }
+```
+
 ### `- kspace_jastrow:` (long-range Jastrow, periodic cells)
 
 | Key | Type | Default | Meaning |

@@ -198,6 +198,23 @@ CrystalAnchors crystal_site_anchors(const io::Config& cfg,
         if (ns->alpha > 0.0)
             out.jitter = std::max(out.jitter, 1.0 / std::sqrt(4.0 * ns->alpha));
     }
+    // A localized pairing determinant: row j of a block starts on the block's
+    // site j (j mod M when there are more pairs than sites); started uniformly,
+    // B ≈ ε would leave the ε = 0 determinant numerically singular.  Its
+    // columns are placed next to their rows by pairing_partners, so the pair
+    // also starts inside a compact φ.
+    for (const io::PairingSpec* ps : io::items_of<io::PairingSpec>(cfg.wavefunction)) {
+        if (!ps->localization) continue;
+        const auto sites = pairing_localization_sites(*ps, groups, cell, dim, "pairing");
+        for (std::size_t b = 0; b < ps->blocks.size(); ++b) {
+            const std::size_t M = sites[b].size() / dim;
+            const ParticleGroup& g = find_group(groups, ps->blocks[b].rows);
+            for (std::size_t i = 0; i < g.size(); ++i)
+                for (std::size_t d = 0; d < dim; ++d)
+                    out.pos[(g.first + i) * dim + d] = sites[b][(i % M) * dim + d];
+        }
+        out.jitter = std::max(out.jitter, 1.0 / std::sqrt(4.0 * ps->localization->alpha_e));
+    }
     return out;
 }
 
@@ -750,11 +767,14 @@ DriverPack App::build_drivers(const std::filesystem::path& checkpoint_dir) {
         }
     }
 
-    // Crystal-site starting points for any crystal determinant or Nosanow
-    // factor (empty otherwise).
+    // Crystal-site starting points for any crystal determinant, Nosanow
+    // factor or localized pairing determinant (empty otherwise).
+    bool localized_pairing = false;
+    for (const io::PairingSpec* ps : io::items_of<io::PairingSpec>(cfg_.wavefunction))
+        localized_pairing |= ps->localization.has_value();
     const CrystalAnchors anchors =
         !io::items_of<io::SlaterSpec>(cfg_.wavefunction).empty() ||
-                !io::items_of<io::NosanowSpec>(cfg_.wavefunction).empty()
+                !io::items_of<io::NosanowSpec>(cfg_.wavefunction).empty() || localized_pairing
             ? crystal_site_anchors(cfg_, groups, cell)
             : CrystalAnchors{};
     // Column particles of any pairing determinant start next to their rows.

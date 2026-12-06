@@ -604,7 +604,7 @@ Config parse_config(const std::string& yaml_text) {
             c.wavefunction.emplace_back(
                 CenterOfMassMomentumSpec{bn["K"].as<std::vector<double>>()});
         } else if (const YAML::Node pn = item["pairing"]) {
-            require_keys(pn, "pairing", {"blocks", "orbital", "backflow"});
+            require_keys(pn, "pairing", {"blocks", "orbital", "backflow", "localization"});
             PairingSpec ps;
             if (const YAML::Node bf = pn["backflow"])
                 ps.backflow = parse_backflow(bf, "pairing backflow", /*with_group=*/true);
@@ -612,7 +612,8 @@ Config parse_config(const std::string& yaml_text) {
                 throw std::runtime_error("pairing needs `blocks:`, a list of "
                                          "{rows: group, columns: group}");
             for (const YAML::Node& bn2 : pn["blocks"]) {
-                require_keys(bn2, "pairing block", {"rows", "columns", "unpaired"});
+                require_keys(bn2, "pairing block",
+                             {"rows", "columns", "unpaired", "sites", "n_sites"});
                 if (!bn2["rows"] || !bn2["columns"])
                     throw std::runtime_error("pairing block needs `rows:` and `columns:`");
                 PairingBlockSpec blk;
@@ -635,7 +636,58 @@ Config parse_config(const std::string& yaml_text) {
                     if (!blk.unpaired_sin.empty() && blk.unpaired_sin.size() != blk.unpaired_k.size())
                         throw std::runtime_error(label + ": `sin:` needs one entry per k");
                 }
+                if (bn2["sites"]) {
+                    blk.sites = bn2["sites"].as<std::string>();
+                    if (blk.sites != "triangular")
+                        throw std::runtime_error("pairing block (" + blk.rows + ", " +
+                                                 blk.columns + "): unknown sites '" + blk.sites +
+                                                 "' (expected triangular)");
+                }
+                if (bn2["n_sites"]) {
+                    if (blk.sites.empty())
+                        throw std::runtime_error("pairing block (" + blk.rows + ", " +
+                                                 blk.columns + "): `n_sites` needs `sites`");
+                    blk.n_sites = bn2["n_sites"].as<int>();
+                    if (*blk.n_sites < 1)
+                        throw std::runtime_error("pairing block (" + blk.rows + ", " +
+                                                 blk.columns + "): `n_sites` must be >= 1");
+                }
                 ps.blocks.push_back(std::move(blk));
+            }
+            if (const YAML::Node ln = pn["localization"]) {
+                // Φ(e, h) = φ(e − h) [ε + Σ_I a_I(e) b_I(h)]: every block needs
+                // its sites, and only a localized item may name sites.
+                require_keys(ln, "pairing localization",
+                             {"alpha_e", "alpha_h", "epsilon", "epsilon_min", "is_fixed"});
+                PairingLocalizationSpec loc;
+                if (!ln["alpha_e"] || !ln["alpha_h"])
+                    throw std::runtime_error("pairing localization needs `alpha_e` and `alpha_h` "
+                                             "(the Gaussian widths of the rows and columns)");
+                loc.alpha_e = ln["alpha_e"].as<double>();
+                loc.alpha_h = ln["alpha_h"].as<double>();
+                if (ln["epsilon"]) loc.epsilon = ln["epsilon"].as<double>();
+                if (ln["epsilon_min"]) loc.epsilon_min = ln["epsilon_min"].as<double>();
+                if (ln["is_fixed"]) loc.is_fixed = ln["is_fixed"].as<std::vector<bool>>();
+                if (!(loc.alpha_e > 0.0) || !(loc.alpha_h > 0.0))
+                    throw std::runtime_error("pairing localization: alpha_e and alpha_h must be > 0");
+                if (!(loc.epsilon_min >= 0.0))
+                    throw std::runtime_error("pairing localization: epsilon_min must be >= 0");
+                if (!(loc.epsilon >= loc.epsilon_min))
+                    throw std::runtime_error("pairing localization: epsilon must be >= epsilon_min");
+                if (!loc.is_fixed.empty() && loc.is_fixed.size() != 3)
+                    throw std::runtime_error("pairing localization: `is_fixed` has three entries "
+                                             "[alpha_e, alpha_h, epsilon]");
+                for (const PairingBlockSpec& blk : ps.blocks)
+                    if (blk.sites.empty())
+                        throw std::runtime_error("pairing localization: block (" + blk.rows + ", " +
+                                                 blk.columns + ") needs `sites:`");
+                ps.localization = loc;
+            } else {
+                for (const PairingBlockSpec& blk : ps.blocks)
+                    if (!blk.sites.empty())
+                        throw std::runtime_error("pairing block (" + blk.rows + ", " +
+                                                 blk.columns + "): `sites` needs the item's "
+                                                 "`localization:`");
             }
             const YAML::Node on = pn["orbital"];
             if (!on) throw std::runtime_error("pairing needs `orbital:`");

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -18,6 +20,7 @@
 #include "hamiltonian/hfd.h"
 #include "hamiltonian/moire.h"
 #include "builders/exchange_classes.h"
+#include "io/config_writer.h"
 #include "io/parser.h"
 #include "population/walker_set.h"
 #include "qmc/app.h"
@@ -27,6 +30,8 @@
 #include "wavefunction/kspace_jastrow.h"
 #include "wavefunction/pade_jastrow.h"
 #include "wavefunction/nosanow_jastrow.h"
+#include "wavefunction/orbital_set.h"
+#include "wavefunction/pairing_determinant.h"
 #include "wavefunction/zero_energy_jastrow.h"
 
 using alea::App;
@@ -2686,6 +2691,7 @@ TEST_CASE("a slater item with backflow at a twist builds a complex backflow dete
         CHECK(b[k].is_fixed == a[k].is_fixed);
         CHECK(b[k].sign_locked == a[k].sign_locked);
         CHECK(b[k].upper_bound == a[k].upper_bound);
+        CHECK(b[k].lower_bound == a[k].lower_bound);
     }
 }
 
@@ -2738,4 +2744,325 @@ wavefunction:
     auto bad = cfg;
     std::get<alea::io::PairingSpec>(bad.wavefunction[0]).backflow[1].group = "nowhere";
     CHECK_THROWS(build_wavefunction(bad, build_groups(bad), nullptr, cell));
+}
+
+// ── Localized pairing determinant ──────────────────────────────────────────
+// Four e–h pairs in a hexagonal cell of side 6 (inradius 3, so the widths
+// have the tail floor −ln(1e-6)/9 ≈ 1.54), on the 4 commensurate sites.
+
+namespace {
+
+const std::string localized_system = R"(project: {seed: 29, log: false, output: false}
+system:
+  lattice: {type: periodic, dimension: 2, shape: hexagonal, L: 6.0}
+  particles:
+    - {name: e, group: e, type: fermions, mass: 1.0, charge: -1, up: 4}
+    - {name: h, group: h, type: fermions, mass: 1.0, charge: 1, up: 4}
+hamiltonian:
+  terms:
+    - {type: inverse_power, pair: [e, e], strength: 1.0, exponent: 3}
+    - {type: inverse_power, pair: [h, h], strength: 1.0, exponent: 3}
+)";
+
+const std::string localized_pairing = R"(  - pairing:
+      blocks: [{rows: e, columns: h, sites: triangular}]
+      orbital: {shells: 2, poly_order: 2, cutoff: 2.8, params: [1.0, 0.2, 1.0, 0.0],
+                is_fixed: [false, false, true, false]}
+      localization: {alpha_e: 2.0, alpha_h: 2.2, epsilon: 0.0, is_fixed: [false, false, false]}
+)";
+
+// Every walker of `ensemble`, as one WalkerSet (the walkers stay alive in `keep`).
+WalkerSet walker_set_of(const alea::WalkerEnsemble& ensemble, const alea::SimulationCell& cell,
+                        std::vector<alea::Walker>& keep) {
+    keep.assign(ensemble.walkers().begin(), ensemble.walkers().end());
+    WalkerSet set(keep.size(), ensemble.n_particles(), ensemble.dim(), cell);
+    for (alea::Walker& w : keep) set.add_walker(w);
+    set.load_all();
+    return set;
+}
+
+}  // namespace
+
+TEST_CASE("a pairing item with localization builds the localized determinant with its "
+          "parameters after the orbital's", "[app][pairing][localized]") {
+    const auto cfg = alea::io::parse_config(localized_system + "wavefunction:\n" + localized_pairing);
+    const auto groups = build_groups(cfg);
+    const auto cell = alea::build_cell(cfg, 8);
+    REQUIRE(cell.ws_radius() == Catch::Approx(3.0));
+    auto psi = build_wavefunction(cfg, groups, nullptr, cell);
+    REQUIRE(psi.components().size() == 1);
+    const auto& pd = dynamic_cast<const alea::PairingDeterminant&>(*psi.components()[0]);
+    CHECK(pd.is_localized());
+    CHECK(pd.is_nodal());
+    const auto params = pd.parameters();
+    REQUIRE(params.size() == 8);   // p0 p1 c0 c2 L alpha_e alpha_h epsilon
+    CHECK(params[4].name == "L");
+    CHECK(params[4].upper_bound == Catch::Approx(3.0));
+    CHECK(params[5].name == "alpha_e");
+    CHECK(params[6].name == "alpha_h");
+    CHECK(params[7].name == "epsilon");
+    const double floor = -std::log(alea::PairingDeterminant::kMaxSiteTail) / 9.0;
+    for (std::size_t k : {5u, 6u}) {
+        CHECK(params[k].sign_locked);
+        CHECK_FALSE(params[k].is_fixed);
+        CHECK(params[k].lower_bound == Catch::Approx(floor));
+    }
+    CHECK_FALSE(params[7].sign_locked);
+    CHECK(params[7].lower_bound == 0.0);
+    CHECK(params[2].is_fixed);   // c0, the scale
+
+    // Without is_fixed the site factor's parameters stay fixed (they move the nodes).
+    auto fixed_cfg = cfg;
+    std::get<alea::io::PairingSpec>(fixed_cfg.wavefunction[0]).localization->is_fixed.clear();
+    auto fixed_psi = build_wavefunction(fixed_cfg, groups, nullptr, cell);
+    const auto fixed_params = fixed_psi.components()[0]->parameters();
+    CHECK(fixed_params[5].is_fixed);
+    CHECK(fixed_params[6].is_fixed);
+    CHECK(fixed_params[7].is_fixed);
+}
+
+TEST_CASE("the localized pairing builder refuses what the site factor cannot do",
+          "[app][pairing][localized]") {
+    using Catch::Matchers::ContainsSubstring;
+    auto build = [](const std::string& yaml) {
+        const auto cfg = alea::io::parse_config(yaml);
+        const auto groups = build_groups(cfg);
+        std::size_t np = 0;
+        for (const auto& g : groups) np = std::max(np, g.last);
+        return build_wavefunction(cfg, groups, nullptr, alea::build_cell(cfg, np));
+    };
+    const std::string wf = "wavefunction:\n";
+    CHECK_NOTHROW(build(localized_system + wf + localized_pairing));
+    // Backflow has no chain rule for B.
+    CHECK_THROWS_WITH(build(localized_system + wf + localized_pairing +
+                            "      backflow: [{group: e, from: e, params: [0.0]}]\n"),
+                      ContainsSubstring("backflow"));
+    // A square cell has no commensurate triangular lattice.
+    std::string square = localized_system;
+    square.replace(square.find("shape: hexagonal"), 16, "shape: square");
+    CHECK_THROWS_WITH(build(square + wf + localized_pairing), ContainsSubstring("60"));
+    // 5 sites do not tile the cell.
+    std::string five = localized_pairing;
+    five.replace(five.find("sites: triangular"), 17, "sites: triangular, n_sites: 5");
+    CHECK_THROWS_WITH(build(localized_system + wf + five), ContainsSubstring("Valid sizes"));
+    // More pairs than sites needs an epsilon floor > 0.
+    std::string three = localized_pairing;
+    three.replace(three.find("sites: triangular"), 17, "sites: triangular, n_sites: 3");
+    CHECK_THROWS_WITH(build(localized_system + wf + three), ContainsSubstring("epsilon_min"));
+    std::string three_floor = three;
+    three_floor.replace(three_floor.find("epsilon: 0.0"), 12, "epsilon: 0.1, epsilon_min: 0.05");
+    CHECK_NOTHROW(build(localized_system + wf + three_floor));
+    // Unbalanced blocks (N+1/2 cells) are not localized.
+    std::string five_e = localized_system;
+    five_e.replace(five_e.find("charge: -1, up: 4"), 17, "charge: -1, up: 5");
+    CHECK_THROWS_WITH(build(five_e + wf + localized_pairing), ContainsSubstring("as many rows"));
+    // A width below the tail floor is refused at construction.
+    std::string narrow = localized_pairing;
+    narrow.replace(narrow.find("alpha_e: 2.0"), 12, "alpha_e: 1.0");
+    CHECK_THROWS_WITH(build(localized_system + wf + narrow), ContainsSubstring("Wigner-Seitz"));
+}
+
+TEST_CASE("walkers of a localized pairing determinant start with each row on its site and "
+          "each column next to its row", "[app][pairing][localized]") {
+    // Row i starts on site i (the crystal limit), column i next to row i
+    // (the pair inside a compact φ), as for the plain determinant.
+    const auto cfg = alea::io::parse_config(localized_system + "wavefunction:\n" + localized_pairing);
+    const auto groups = build_groups(cfg);
+    const auto cell = alea::build_cell(cfg, 8);
+    const auto anchors = alea::crystal_site_anchors(cfg, groups, cell);
+    const std::vector<double> sites = alea::commensurate_triangular_sites(cell, 4);
+    REQUIRE(anchors.pos.size() == 16);
+    for (std::size_t i = 0; i < 4; ++i)
+        for (std::size_t d = 0; d < 2; ++d) {
+            CHECK(anchors.pos[i * 2 + d] == sites[i * 2 + d]);
+            CHECK(std::isnan(anchors.pos[(4 + i) * 2 + d]));
+        }
+    CHECK(anchors.jitter == Catch::Approx(1.0 / std::sqrt(8.0)));
+    const auto partners = alea::pairing_partners(cfg, groups, cell);
+    REQUIRE(partners.partner.size() == 8);
+    for (std::size_t i = 0; i < 4; ++i) {
+        CHECK(partners.partner[i] == -1);
+        CHECK(partners.partner[4 + i] == std::ptrdiff_t(i));
+    }
+    CHECK(partners.spread == Catch::Approx(2.8 / 8.0));
+}
+
+TEST_CASE("a localized pairing determinant is optimized with every parameter free, sampled by "
+          "DMC, and replayed from the snapshot", "[app][pairing][localized][optimize]") {
+    // The optimizer stage moves φ (p0, p1, c2, L) and the site factor (α_e,
+    // α_h, ε, starting at its bound ε = 0) together; the bounds hold; the DMC
+    // stage runs on the optimized ψ; the snapshot rebuilds the same ψ.
+    const std::string qmc = R"(qmc:
+  - {method: optimizer, type: linear, parameters: all, max_iterations: 3, random_walk: metropolis,
+     threads: 1, samples: 64, equilibration_blocks: 10, accumulation_blocks: 20,
+     steps_per_block: 5, sub_steps: 1, time_step: 0.4}
+  - {method: dmc, random_walk: drift_diffusion, time_step: 0.01, samples: 64, threads: 1,
+     equilibration_blocks: 5, accumulation_blocks: 10, steps_per_block: 5, sub_steps: 1}
+)";
+    const std::string yaml = localized_system + "wavefunction:\n" + localized_pairing + qmc;
+    const auto cfg = alea::io::parse_config(yaml);
+    auto pack = App(cfg).build_drivers();
+    REQUIRE(pack.drivers.size() == 2);
+    const std::vector<double> start = [&] {
+        std::vector<double> v;
+        for (const auto& p : pack.psi->components()[0]->parameters()) v.push_back(p.value);
+        return v;
+    }();
+    REQUIRE_NOTHROW(pack.drivers[0]->run());
+    const auto params = pack.psi->components()[0]->parameters();
+    bool moved = false;
+    for (std::size_t k = 0; k < params.size(); ++k) {
+        INFO(params[k].name);
+        CHECK(std::isfinite(params[k].value));
+        moved |= params[k].value != start[k];
+    }
+    CHECK(moved);
+    const double floor = -std::log(alea::PairingDeterminant::kMaxSiteTail) / 9.0;
+    CHECK(params[4].value <= 3.0);
+    CHECK(params[5].value >= floor);
+    CHECK(params[6].value >= floor);
+    CHECK(params[7].value >= 0.0);
+    WARN("optimized: L = " << params[4].value << ", alpha_e = " << params[5].value
+         << ", alpha_h = " << params[6].value << ", epsilon = " << params[7].value);
+
+    (void)alea::carry_over_walkers(pack, 0, 1);
+    REQUIRE_NOTHROW(pack.drivers[1]->run());
+    auto* dmc = dynamic_cast<alea::DMC*>(pack.drivers[1].get());
+    REQUIRE(dmc != nullptr);
+    CHECK(std::isfinite(dmc->energy()));
+
+    // Snapshot of the optimized values, as main writes it, then rebuilt.
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "alea_localized_snapshot";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "run");
+    const std::filesystem::path src = dir / "eh.yaml";
+    std::ofstream(src) << yaml;
+    std::vector<std::vector<double>> final_params;
+    for (const auto& component : pack.psi->components()) {
+        std::vector<double> values;
+        for (const alea::Parameter& p : component->parameters()) values.push_back(p.value);
+        final_params.push_back(std::move(values));
+    }
+    alea::io::write_config_snapshot(src.string(), final_params, dir / "run", cfg.seed);
+    const auto replay = alea::io::parse_config_file((dir / "run" / "eh.yaml").string());
+    const auto groups = build_groups(replay);
+    const auto cell = alea::build_cell(replay, 8);
+    auto rebuilt = build_wavefunction(replay, groups, nullptr, cell);
+    const auto rp = rebuilt.components()[0]->parameters();
+    REQUIRE(rp.size() == params.size());
+    for (std::size_t k = 0; k < rp.size(); ++k) {
+        INFO(rp[k].name);
+        CHECK(rp[k].value == params[k].value);
+        CHECK(rp[k].is_fixed == params[k].is_fixed);
+    }
+    std::vector<alea::Walker> keep_a, keep_b;
+    WalkerSet a = walker_set_of(*pack.ensembles[1], cell, keep_a);
+    WalkerSet b = walker_set_of(*pack.ensembles[1], cell, keep_b);
+    pack.psi->evaluate_batch(a);
+    rebuilt.evaluate_batch(b);
+    for (std::size_t w = 0; w < a.num_walkers(); ++w) CHECK(a.log_psi()[w] == b.log_psi()[w]);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a parameters: nodal stage moves the localized determinant and pins the Jastrow",
+          "[app][pairing][localized][optimize]") {
+    const std::string jastrow =
+        "  - jastrow: {type: drummond, pair: [e, h], params: [0.01], is_fixed: [false], "
+        "truncation: 3, cutoff: 2.5, cutoff_fixed: true}\n";
+    const std::string qmc = R"(qmc:
+  - {method: optimizer, type: linear, parameters: nodal, max_iterations: 2, random_walk: metropolis,
+     threads: 1, samples: 64, equilibration_blocks: 10, accumulation_blocks: 20,
+     steps_per_block: 5, sub_steps: 1, time_step: 0.4}
+)";
+    const auto cfg = alea::io::parse_config(localized_system + "wavefunction:\n" + localized_pairing +
+                                            jastrow + qmc);
+    auto pack = App(cfg).build_drivers();
+    const auto pairing_start = [&] {
+        std::vector<double> v;
+        for (const auto& p : pack.psi->components()[0]->parameters()) v.push_back(p.value);
+        return v;
+    }();
+    const double jastrow_start = pack.psi->components()[1]->parameters()[0].value;
+    REQUIRE_NOTHROW(pack.drivers[0]->run());
+    CHECK(pack.psi->components()[1]->parameters()[0].value == jastrow_start);
+    CHECK_FALSE(pack.psi->components()[1]->parameters()[0].is_fixed);   // scope restored
+    bool moved = false;
+    const auto params = pack.psi->components()[0]->parameters();
+    for (std::size_t k = 0; k < params.size(); ++k) moved |= params[k].value != pairing_start[k];
+    CHECK(moved);
+}
+
+namespace {
+
+const std::string localized_vmc = R"(qmc:
+  - {method: vmc, random_walk: metropolis, time_step: 0.3, samples: 16, threads: 1,
+     equilibration_blocks: 2, accumulation_blocks: 10, steps_per_block: 5, sub_steps: 1}
+)";
+
+double vmc_energy(alea::DriverPack& pack) {
+    auto* vmc = dynamic_cast<alea::VMC*>(pack.drivers.at(0).get());
+    REQUIRE(vmc != nullptr);
+    vmc->run();
+    return vmc->energy();
+}
+
+}  // namespace
+
+TEST_CASE("P1: VMC of the localized determinant at epsilon = 0 with a constant phi follows the "
+          "two-Slater crystal chain step by step", "[app][pairing][localized][physics]") {
+    // det[Σ_I a_I(e_i) b_I(h_j)] = det A det B (Cauchy–Binet, N = M = 4);
+    // from the same walkers the moves draw the same numbers, so the whole
+    // chain, hence the energy, agrees to round-off with the crystal of two
+    // Gaussian Slater determinants.
+    const std::string crystal = R"(wavefunction:
+  - slater: {group: e, orbitals: {type: gaussian, sites: triangular, alpha: 2.0}}
+  - slater: {group: h, orbitals: {type: gaussian, sites: triangular, alpha: 2.2}}
+)";
+    const std::string localized = R"(wavefunction:
+  - pairing:
+      blocks: [{rows: e, columns: h, sites: triangular}]
+      orbital: {shells: 1, params: [1.0], is_fixed: [true]}
+      localization: {alpha_e: 2.0, alpha_h: 2.2, epsilon: 0.0}
+)";
+    auto pa = App(alea::io::parse_config(localized_system + crystal + localized_vmc)).build_drivers();
+    auto pb = App(alea::io::parse_config(localized_system + localized + localized_vmc)).build_drivers();
+    // The crystal starts every particle on a site, the localized item its
+    // holes next to their electrons; hand the crystal's start to both.
+    auto wa = pa.ensembles[0]->walkers();
+    auto wb = pb.ensembles[0]->walkers();
+    REQUIRE(wa.size() == wb.size());
+    for (std::size_t w = 0; w < wa.size(); ++w) wb[w].set_positions(wa[w].positions());
+    pb.drivers[0]->reload_configurations();
+    const double ea = vmc_energy(pa), eb = vmc_energy(pb);
+    CAPTURE(ea, eb);
+    CHECK(std::isfinite(ea));
+    CHECK(eb == Catch::Approx(ea).epsilon(1e-10).margin(1e-12));
+}
+
+TEST_CASE("P2: VMC of the localized determinant at large epsilon follows the plain pairing "
+          "chain step by step", "[app][pairing][localized][physics]") {
+    // Φ = ε φ (1 + O(1/ε)): at ε = 1e12 every ratio, gradient and laplacian
+    // equals the plain determinant's to ~1e-12, so from the same walkers and
+    // seed the chain and its energy agree to round-off.
+    const std::string orbital = "      orbital: {shells: 2, poly_order: 2, cutoff: 2.8, "
+                                "params: [1.0, 0.2, 1.0, 0.0]}\n";
+    const std::string plain = "wavefunction:\n  - pairing:\n      blocks: [{rows: e, columns: h}]\n" +
+                              orbital;
+    const std::string localized =
+        "wavefunction:\n  - pairing:\n      blocks: [{rows: e, columns: h, sites: triangular}]\n" +
+        orbital + "      localization: {alpha_e: 2.0, alpha_h: 2.2, epsilon: 1.0e12}\n";
+    auto pa = App(alea::io::parse_config(localized_system + plain + localized_vmc)).build_drivers();
+    auto pb = App(alea::io::parse_config(localized_system + localized + localized_vmc)).build_drivers();
+    // The two items start their walkers differently (column next to its row
+    // vs. both on the sites); hand the plain chain's start to both.
+    auto wa = pa.ensembles[0]->walkers();
+    auto wb = pb.ensembles[0]->walkers();
+    REQUIRE(wa.size() == wb.size());
+    for (std::size_t w = 0; w < wa.size(); ++w) wb[w].set_positions(wa[w].positions());
+    pb.drivers[0]->reload_configurations();   // the VMC loaded its walkers at build time
+    const double ea = vmc_energy(pa), eb = vmc_energy(pb);
+    CAPTURE(ea, eb);
+    CHECK(std::isfinite(ea));
+    CHECK(eb == Catch::Approx(ea).epsilon(1e-9).margin(1e-12));
 }

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -450,4 +451,96 @@ TEST_CASE("density_matrix refuses impossible requests at construction",
     WalkerSet set(1, 6, 2, cell);
     const std::vector<double> weights{1.0};
     CHECK_THROWS_WITH(unbound.accumulate(set, weights), ContainsSubstring("bind_wavefunction"));
+}
+
+TEST_CASE("Virtual-move ratios of a localized pairing determinant equal fresh evaluations",
+          "[density_matrix][shifted_pairs][localized]") {
+    // Φ(e, h) = φ(e − h)[ε + Σ_I a_I(e) b_I(h)] on the 4 sites of a hexagonal
+    // cell: not translation invariant, so a pair shifted together changes the
+    // corner of its block.  The estimator's one- and two-body ratios must
+    // equal ψ recomputed at the displaced configurations.
+    const std::array<double, 4> hv{6.0, 0.0, 3.0, 3.0 * std::sqrt(3.0)};
+    const SimulationCell cell(2, hv);
+    const std::size_t np = 8, nw = 3;
+    const std::vector<double> sites = commensurate_triangular_sites(cell, 4);
+    auto make = [&] {
+        std::vector<PairingDeterminant::Block> blocks;
+        blocks.push_back({group("e", 0, 4), group("h", 4, 8), nullptr});
+        std::vector<Parameter> params{{"p0", 1.0, true, false}, {"p1", 0.2, false, false},
+                                      {"alpha_e", 2.0, false, true}, {"alpha_h", 2.3, false, true},
+                                      {"epsilon", 0.2, false, false}};
+        PairingDeterminant::Localization loc;
+        loc.sites.push_back(sites);
+        loc.fold_radius = cell.ws_radius();
+        TrialWavefunction psi;
+        psi.add_component(std::make_unique<PairingDeterminant>(
+            PairOrbital(cell, 2, -1), std::move(blocks), std::move(params), std::move(loc)));
+        return psi;
+    };
+    // Electron i near site i, hole i near site (i + 1) mod 4.
+    WalkerSet set(nw, np, 2, cell);
+    numerics::Random rng(41);
+    for (std::size_t w = 0; w < nw; ++w)
+        for (std::size_t i = 0; i < 4; ++i)
+            for (std::size_t d = 0; d < 2; ++d) {
+                set.positions()[(i * 2 + d) * nw + w] = sites[i * 2 + d] + 0.4 * rng.uniform(-1, 1);
+                set.positions()[((4 + i) * 2 + d) * nw + w] =
+                    sites[((i + 1) % 4) * 2 + d] + 0.4 * rng.uniform(-1, 1);
+            }
+    set.dist_tables().build_all(set.positions());
+    TrialWavefunction psi = make();
+    psi.evaluate_batch(set);
+    REQUIRE(psi.components_without_shifted_pairs().empty());
+    const std::vector<double> before(set.positions().begin(), set.positions().end());
+
+    VirtualMovePlan plan;
+    for (std::size_t p = 0; p < np; ++p) plan.singles.push_back(p);
+    plan.pairs.push_back({ParticleRange{0, 4}, ParticleRange{4, 8}});
+    const std::vector<double> shift{0.7, -1.1, 2.3, 0.4, 0.9, -0.6};   // [d * nw + w]
+    std::vector<double> one(np * nw), two(plan.n_two_body() * nw), scratch(plan.max_channel() * nw);
+    virtual_move_ratios(psi, set, cell, plan, shift, one, two, scratch);
+    for (std::size_t k = 0; k < before.size(); ++k) REQUIRE(set.positions()[k] == before[k]);
+
+    // ψ(moved)/ψ(R) from a fresh evaluation, signs included.
+    auto fresh_ratio = [&](std::initializer_list<std::size_t> moved_particles) {
+        WalkerSet s(nw, np, 2, cell);
+        std::copy(before.begin(), before.end(), s.positions().begin());
+        for (const std::size_t p : moved_particles)
+            for (std::size_t w = 0; w < nw; ++w) {
+                double r[2] = {before[(p * 2) * nw + w] + shift[w],
+                               before[(p * 2 + 1) * nw + w] + shift[nw + w]};
+                cell.wrap(r);
+                s.positions()[(p * 2) * nw + w] = r[0];
+                s.positions()[(p * 2 + 1) * nw + w] = r[1];
+            }
+        s.dist_tables().build_all(s.positions());
+        TrialWavefunction q = make();
+        q.evaluate_batch(s);
+        std::vector<double> out(nw);
+        const auto& pd0 = dynamic_cast<const PairingDeterminant&>(*psi.components()[0]);
+        const auto& pd1 = dynamic_cast<const PairingDeterminant&>(*q.components()[0]);
+        for (std::size_t w = 0; w < nw; ++w) {
+            const double d0 = Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(
+                                  pd0.matrix(0, w).data()).determinant();
+            const double d1 = Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(
+                                  pd1.matrix(0, w).data()).determinant();
+            out[w] = d1 / d0;
+        }
+        return out;
+    };
+    for (std::size_t p = 0; p < np; ++p) {
+        const auto ref = fresh_ratio({p});
+        for (std::size_t w = 0; w < nw; ++w) {
+            CAPTURE(p, w);
+            CHECK(one[p * nw + w] == Catch::Approx(ref[w]).epsilon(1e-9).margin(1e-12));
+        }
+    }
+    for (std::size_t i = 0; i < 4; ++i)
+        for (std::size_t j = 0; j < 4; ++j) {
+            const auto ref = fresh_ratio({i, 4 + j});
+            for (std::size_t w = 0; w < nw; ++w) {
+                CAPTURE(i, j, w);
+                CHECK(two[(i * 4 + j) * nw + w] == Catch::Approx(ref[w]).epsilon(1e-9).margin(1e-12));
+            }
+        }
 }
