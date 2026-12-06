@@ -198,18 +198,22 @@ CrystalAnchors crystal_site_anchors(const io::Config& cfg,
         if (ns->alpha > 0.0)
             out.jitter = std::max(out.jitter, 1.0 / std::sqrt(4.0 * ns->alpha));
     }
-    // A localized pairing determinant: row j of a block starts on the block's
-    // site j (j mod M when there are more pairs than sites); started uniformly,
-    // B ≈ ε would leave the ε = 0 determinant numerically singular.  Its
-    // columns are placed next to their rows by pairing_partners, so the pair
-    // also starts inside a compact φ.
+    // A localized pairing determinant: paired row j of a block starts on the
+    // block's site j (j mod M when there are more pairs than sites); started
+    // uniformly, B ≈ ε would leave the ε = 0 determinant numerically singular.
+    // Its columns are placed next to their rows by pairing_partners, so the
+    // pair also starts inside a compact φ.  Rows beyond the pairs (the extra
+    // particles of an unbalanced block, carried by unpaired orbitals) have no
+    // site and start uniformly, as for the plain determinant.
     for (const io::PairingSpec* ps : io::items_of<io::PairingSpec>(cfg.wavefunction)) {
         if (!ps->localization) continue;
         const auto sites = pairing_localization_sites(*ps, groups, cell, dim, "pairing");
         for (std::size_t b = 0; b < ps->blocks.size(); ++b) {
             const std::size_t M = sites[b].size() / dim;
             const ParticleGroup& g = find_group(groups, ps->blocks[b].rows);
-            for (std::size_t i = 0; i < g.size(); ++i)
+            const std::size_t pairs =
+                std::min(g.size(), find_group(groups, ps->blocks[b].columns).size());
+            for (std::size_t i = 0; i < pairs; ++i)
                 for (std::size_t d = 0; d < dim; ++d)
                     out.pos[(g.first + i) * dim + d] = sites[b][(i % M) * dim + d];
         }

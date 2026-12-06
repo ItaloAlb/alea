@@ -263,7 +263,7 @@ cusps belong to the Jastrow factor.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `blocks` | list | — (required) | One determinant each: `{ rows: group, columns: group, unpaired: {...} }` |
-| `blocks[].unpaired` | map | none | Single-particle orbitals that complete a block with more rows than columns (or the reverse): `{ type: plane_wave, k: [[n1, n2], ...], sin: [bool, ...] }`, with $\mathbf k = n_1\mathbf b_1 + n_2\mathbf b_2$ in the reciprocal vectors of the lattice vectors as given (as for `twist`); cos unless `sin` says otherwise. Exactly $\lvert N_\text{rows} - N_\text{columns}\rvert$ of them |
+| `blocks[].unpaired` | map | none | Single-particle orbitals that complete a block with more rows than columns (or the reverse): `{ type: plane_wave, k: [[n1, n2], ...], sin: [bool, ...] }`, with $\mathbf k = n_1\mathbf b_1 + n_2\mathbf b_2$ in the reciprocal vectors of the lattice vectors as given (as for `twist`); cos unless `sin` says otherwise. Exactly $\lvert N_\text{rows} - N_\text{columns}\rvert$ of them. Also with `localization`, where they carry no site factor |
 | `orbital.type` | `cosine_polynomial` | `cosine_polynomial` | Form of $\varphi$ |
 | `orbital.shells` | int | `0` | Number of stars $S$ in the cosine part (periodic 2D only) |
 | `orbital.poly_order` | int | none | $M \ge 1$ of the cutoff polynomial; omit for no polynomial |
@@ -321,16 +321,16 @@ and $\varepsilon$ weighs a site-free channel. The limits:
 |---|---|
 | $\varepsilon = 0$, $\varphi$ constant, $N = M$ | $\det[a_I(\mathbf e_i)]\det[b_I(\mathbf h_j)]$ (Cauchy–Binet): the crystal of two Gaussian `slater` determinants on the same sites |
 | $\varepsilon = 0$, $N < M$ | a sum over the $N$-site subsets: a crystal with delocalized pair vacancies |
-| $\varepsilon = 0$, $N > M$ | zero identically (the matrix has rank at most $M$), so $\varepsilon$ needs a floor > 0 |
+| $\varepsilon = 0$, $N > M$ | two pairs share a site. For a constant or separable $\varphi$ the matrix $A B^\mathsf{T}$ has rank at most $M$ and $\psi$ vanishes identically; a general $\varphi$ (cosines plus cutoff polynomial) keeps full rank. $\varepsilon$ is still given a floor > 0 here |
 | $\varepsilon \to \infty$ | $\varepsilon^N \det\varphi(\mathbf e_i - \mathbf h_j)$, the plain pairing determinant |
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `blocks[].sites` | `triangular` | — (required with `localization`) | Sites of the block, on a triangular lattice commensurate with a hexagonal periodic 2D cell; refused without `localization` |
-| `blocks[].n_sites` | int | rows of the block | $M_b$. All blocks of the item share one lattice of $\sum_b M_b$ sites (a Loeschian number), block $b$ taking the next $M_b$ of them, as a `slater` crystal splits its sites between spins |
+| `blocks[].n_sites` | int | pairs of the block, $\min(N_\text{rows}, N_\text{columns})$ | $M_b$. All blocks of the item share one lattice of $\sum_b M_b$ sites (a Loeschian number), block $b$ taking the next $M_b$ of them, as a `slater` crystal splits its sites between spins |
 | `localization.alpha_e`, `alpha_h` | float > 0 | — (required) | Gaussian widths of the row and column particles |
 | `localization.epsilon` | float ≥ `epsilon_min` | `0` | $\varepsilon$ |
-| `localization.epsilon_min` | float ≥ 0 | `0` | Smallest $\varepsilon$ the optimizer may reach; must be > 0 when a block has more rows than sites |
+| `localization.epsilon_min` | float ≥ 0 | `0` | Smallest $\varepsilon$ the optimizer may reach; must be > 0 when a block has more pairs than sites |
 | `localization.is_fixed` | list of 3 bool | all fixed | `[alpha_e, alpha_h, epsilon]`; they move the nodes, so they are optimized only when freed |
 
 The three parameters follow the orbital's, in the order
@@ -344,11 +344,18 @@ Delocalization is therefore reached through $\varepsilon$, not through
 $\alpha \to 0$; in small cells the floor is far from flat (at $N = M = 16$ the
 site factor stays modulated by about 15%).
 
-Localization is refused together with `backflow`, with `unpaired` orbitals,
-and for blocks with more rows than columns. Row $j$ of a block starts on the
-block's site $j$, jittered by $1/\sqrt{4\alpha_e}$, as the particles of a
-crystal determinant do; column $j$ then starts next to row $j$ by the rule
-above, so the pair also starts inside a compact $\varphi$. Each
+An unbalanced block keeps its `unpaired` orbitals. With $K$ more rows than
+columns (extra electrons, say) it is
+$\det[\Phi(\mathbf e_i, \mathbf h_j) \mid \chi_k(\mathbf e_i)]$, and the
+reverse adds rows $\chi_k(\mathbf h_j)$. The $\chi_k$ carry no site factor
+and depend on no parameter, and the sites count the pairs only.
+Localization is refused together with `backflow`.
+
+Paired row $j$ of a block starts on the block's site $j$, jittered by
+$1/\sqrt{4\alpha_e}$, as the particles of a crystal determinant do; column $j$
+then starts next to row $j$ by the rule above, so the pair also starts inside a
+compact $\varphi$. The extra particles of an unbalanced block start uniformly.
+Each
 walker stores, per block, the column derivatives of the matrix
 ($2 n^2 d$ doubles) and the site Gaussians of its particles
 ($(N_\text{rows} + N_\text{columns}) M$), on top of the plain determinant's

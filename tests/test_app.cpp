@@ -20,6 +20,7 @@
 #include "hamiltonian/hfd.h"
 #include "hamiltonian/moire.h"
 #include "builders/exchange_classes.h"
+#include "builders/wavefunction_builders.h"
 #include "io/config_writer.h"
 #include "io/parser.h"
 #include "population/walker_set.h"
@@ -2852,10 +2853,10 @@ TEST_CASE("the localized pairing builder refuses what the site factor cannot do"
     std::string three_floor = three;
     three_floor.replace(three_floor.find("epsilon: 0.0"), 12, "epsilon: 0.1, epsilon_min: 0.05");
     CHECK_NOTHROW(build(localized_system + wf + three_floor));
-    // Unbalanced blocks (N+1/2 cells) are not localized.
+    // An unbalanced block needs its unpaired orbitals, localized or not.
     std::string five_e = localized_system;
     five_e.replace(five_e.find("charge: -1, up: 4"), 17, "charge: -1, up: 5");
-    CHECK_THROWS_WITH(build(five_e + wf + localized_pairing), ContainsSubstring("as many rows"));
+    CHECK_THROWS_WITH(build(five_e + wf + localized_pairing), ContainsSubstring("unpaired"));
     // A width below the tail floor is refused at construction.
     std::string narrow = localized_pairing;
     narrow.replace(narrow.find("alpha_e: 2.0"), 12, "alpha_e: 1.0");
@@ -2885,6 +2886,39 @@ TEST_CASE("walkers of a localized pairing determinant start with each row on its
         CHECK(partners.partner[4 + i] == std::ptrdiff_t(i));
     }
     CHECK(partners.spread == Catch::Approx(2.8 / 8.0));
+}
+
+TEST_CASE("a localized pairing item builds with unpaired orbitals; its sites count the pairs "
+          "and its extra particles start uniformly", "[app][pairing][localized][unpaired]") {
+    // Two extra electrons (6 e, 4 h): det[Φ(e_i, h_j) | χ_k(e_i)] with two
+    // plane waves, on 4 sites (one per pair, the default n_sites).
+    std::string system = localized_system;
+    system.replace(system.find("charge: -1, up: 4"), 17, "charge: -1, up: 6");
+    std::string pairing = localized_pairing;
+    pairing.replace(pairing.find("sites: triangular}"), 18,
+                    "sites: triangular, unpaired: {type: plane_wave, k: [[1, 0], [1, 0]], "
+                    "sin: [false, true]}}");
+    const auto cfg = alea::io::parse_config(system + "wavefunction:\n" + pairing);
+    const auto groups = build_groups(cfg);
+    const auto cell = alea::build_cell(cfg, 10);
+    auto psi = build_wavefunction(cfg, groups, nullptr, cell);
+    const auto& pd = dynamic_cast<const alea::PairingDeterminant&>(*psi.components()[0]);
+    CHECK(pd.is_localized());
+    CHECK(pd.parameters().size() == 8);   // the χ_k add no parameter
+    const auto sites = alea::pairing_localization_sites(
+        std::get<alea::io::PairingSpec>(cfg.wavefunction[0]), groups, cell, 2, "pairing");
+    REQUIRE(sites.size() == 1);
+    CHECK(sites[0].size() == 8);          // 4 sites: the pairs, not the 6 rows
+
+    const auto anchors = alea::crystal_site_anchors(cfg, groups, cell);
+    REQUIRE(anchors.pos.size() == 20);
+    for (std::size_t i = 0; i < 4; ++i)
+        for (std::size_t d = 0; d < 2; ++d) CHECK(anchors.pos[i * 2 + d] == sites[0][i * 2 + d]);
+    for (std::size_t i = 4; i < 6; ++i) CHECK(std::isnan(anchors.pos[i * 2]));   // extra e: uniform
+    const auto partners = alea::pairing_partners(cfg, groups, cell);
+    for (std::size_t j = 0; j < 4; ++j) CHECK(partners.partner[6 + j] == std::ptrdiff_t(j));
+    CHECK(partners.partner[4] == -1);
+    CHECK(partners.partner[5] == -1);
 }
 
 TEST_CASE("a localized pairing determinant is optimized with every parameter free, sampled by "
@@ -3065,4 +3099,17 @@ TEST_CASE("P2: VMC of the localized determinant at large epsilon follows the pla
     CAPTURE(ea, eb);
     CHECK(std::isfinite(ea));
     CHECK(eb == Catch::Approx(ea).epsilon(1e-9).margin(1e-12));
+}
+
+TEST_CASE("VMC of a localized pairing item with unpaired orbitals runs through the app",
+          "[app][pairing][localized][unpaired]") {
+    std::string system = localized_system;
+    system.replace(system.find("charge: -1, up: 4"), 17, "charge: -1, up: 6");
+    std::string pairing = localized_pairing;
+    pairing.replace(pairing.find("sites: triangular}"), 18,
+                    "sites: triangular, unpaired: {type: plane_wave, k: [[1, 0], [1, 0]], "
+                    "sin: [false, true]}}");
+    auto pack = App(alea::io::parse_config(system + "wavefunction:\n" + pairing + localized_vmc))
+                    .build_drivers();
+    CHECK(std::isfinite(vmc_energy(pack)));
 }

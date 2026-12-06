@@ -13,6 +13,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <Eigen/Dense>
+
 #include "numerics/random.h"
 #include "population/simulation_cell.h"
 #include "population/walker.h"
@@ -1148,5 +1150,384 @@ TEST_CASE("A localized pairing determinant with two blocks on disjoint slices of
                     }
                 }
         }
+    }
+}
+
+// ── Localized pairing with unpaired orbitals (unbalanced blocks) ───────────
+//
+// det[Φ(e_i, h_j) | χ_k(e_i)] with K more electrons (rows) than holes
+// (columns), or det[Φ; χ_k(h_j)] with K more holes, on the 4 sites of the
+// hexagonal cell of side 6 (one site per pair).  χ_k are plane waves at
+// reciprocal vectors of the cell; they carry no site factor and no parameter.
+
+namespace {
+
+struct UnbalancedSpec {
+    std::size_t ne = 5, nh = 4;                       // rows (e), columns (h)
+    std::vector<std::array<int, 2>> k{{1, 0}};        // unpaired k = n1 b1 + n2 b2
+    std::vector<char> is_sin{0};
+    int shells = 2;
+    int poly_order = 2;
+    std::vector<double> orbital{1.0, 0.3, 1.0, -0.05, 2.8};   // [p0, p1, c0, c2, L]
+    std::vector<bool> orbital_fixed{false, false, true, false, false};
+    double alpha_e = 2.0, alpha_h = 1.7, epsilon = 0.3;
+    bool localized = true;
+};
+
+std::unique_ptr<PlaneWaveOrbitalSet> hex_plane_waves(const SimulationCell& cell,
+                                                     const UnbalancedSpec& sp) {
+    const std::span<const double> a = cell.vectors();
+    // b_i · a_j = 2π δ_ij for the 2-D cell a1 = (a0, a1), a2 = (a2, a3).
+    const double det = a[0] * a[3] - a[1] * a[2];
+    const double b1[2] = {kTwoPi * a[3] / det, -kTwoPi * a[2] / det};
+    const double b2[2] = {-kTwoPi * a[1] / det, kTwoPi * a[0] / det};
+    std::vector<double> k;
+    for (const auto& n : sp.k) {
+        k.push_back(n[0] * b1[0] + n[1] * b2[0]);
+        k.push_back(n[0] * b1[1] + n[1] * b2[1]);
+    }
+    return std::make_unique<PlaneWaveOrbitalSet>(2, std::move(k), sp.is_sin);
+}
+
+std::unique_ptr<PairingDeterminant> unbalanced_component(const SimulationCell& cell,
+                                                         const UnbalancedSpec& sp) {
+    std::vector<Parameter> params;
+    for (std::size_t i = 0; i < sp.orbital.size(); ++i)
+        params.push_back({"o" + std::to_string(i), sp.orbital[i], sp.orbital_fixed[i], false});
+    std::vector<PairingDeterminant::Block> blocks;
+    blocks.push_back({group("e", 0, sp.ne), group("h", sp.ne, sp.ne + sp.nh),
+                      hex_plane_waves(cell, sp)});
+    PairOrbital orbital(cell, static_cast<std::size_t>(sp.shells), sp.poly_order);
+    if (!sp.localized)
+        return std::make_unique<PairingDeterminant>(std::move(orbital), std::move(blocks),
+                                                    std::move(params));
+    params.push_back({"alpha_e", sp.alpha_e, false, true});
+    params.push_back({"alpha_h", sp.alpha_h, false, true});
+    Parameter eps{"epsilon", sp.epsilon, false};
+    eps.lower_bound = 0.0;
+    params.push_back(eps);
+    PairingDeterminant::Localization loc;
+    loc.sites.push_back(hex_sites(cell, std::min(sp.ne, sp.nh)));
+    loc.fold_radius = cell.ws_radius();
+    return std::make_unique<PairingDeterminant>(std::move(orbital), std::move(blocks),
+                                                std::move(params), std::move(loc));
+}
+
+TrialWavefunction unbalanced_psi(const SimulationCell& cell, const UnbalancedSpec& sp) {
+    TrialWavefunction psi;
+    psi.add_component(unbalanced_component(cell, sp));
+    return psi;
+}
+
+// Paired electron i near site i, paired hole j near site (j + 1) mod 4; the
+// extra particles uniform in the cell.
+struct UnbalancedWalkers {
+    std::vector<Walker> walkers;
+    WalkerSet set;
+    UnbalancedWalkers(std::size_t nw, const SimulationCell& cell, const UnbalancedSpec& sp,
+                      std::uint64_t seed, double noise = 0.5)
+        : set(nw, sp.ne + sp.nh, 2, cell) {
+        const std::vector<double> sites = hex_sites(cell, 4);
+        const std::span<const double> a = cell.vectors();
+        numerics::Random rng(seed);
+        const std::size_t np = sp.ne + sp.nh;
+        walkers.reserve(nw);
+        for (std::size_t w = 0; w < nw; ++w) {
+            std::vector<double> pos(np * 2);
+            for (std::size_t p = 0; p < np; ++p) {
+                const bool electron = p < sp.ne;
+                const std::size_t i = electron ? p : p - sp.ne;
+                double r[2];
+                if (i < 4) {
+                    const std::size_t site = electron ? i : (i + 1) % 4;
+                    r[0] = sites[site * 2] + noise * rng.uniform(-1, 1);
+                    r[1] = sites[site * 2 + 1] + noise * rng.uniform(-1, 1);
+                } else {
+                    const double f1 = rng.uniform(0, 1), f2 = rng.uniform(0, 1);
+                    r[0] = f1 * a[0] + f2 * a[2];
+                    r[1] = f1 * a[1] + f2 * a[3];
+                }
+                cell.wrap(r);
+                pos[p * 2] = r[0];
+                pos[p * 2 + 1] = r[1];
+            }
+            walkers.emplace_back(np, 2);
+            walkers.back().set_positions(pos);
+        }
+        for (auto& w : walkers) set.add_walker(w);
+        set.load_all();
+    }
+};
+
+std::vector<UnbalancedSpec> unbalanced_cases() {
+    UnbalancedSpec one;                         // 5 e, 4 h, one cosine
+    UnbalancedSpec two;                         // 6 e, 4 h, cos and sin at b1
+    two.ne = 6;
+    two.k = {{1, 0}, {1, 0}};
+    two.is_sin = {0, 1};
+    UnbalancedSpec holes;                       // 4 e, 5 h: extra matrix row
+    holes.ne = 4;
+    holes.nh = 5;
+    holes.k = {{0, 1}};
+    holes.is_sin = {1};
+    return {one, two, holes};
+}
+
+}  // namespace
+
+TEST_CASE("Localized pairing with one unpaired orbital equals the Laplace expansion along the "
+          "unpaired column", "[pairing][localized][unpaired]") {
+    // 5 electrons, 4 holes, 4 sites, φ = 1: the matrix is
+    // [Φ(e_i, h_j) | cos(b1·e_i)] with Φ = ε + Σ_I a_I(e) b_I(h), built here
+    // from the definition, and det = Σ_i (−1)^(i+4) cos(b1·e_i) det(minor_i).
+    const SimulationCell cell = hex_cell();
+    UnbalancedSpec sp;
+    sp.shells = 1;
+    sp.poly_order = -1;
+    sp.orbital = {1.0};
+    sp.orbital_fixed = {true};
+    const std::size_t nw = 4;
+    UnbalancedWalkers ws(nw, cell, sp, 141);
+    TrialWavefunction psi = unbalanced_psi(cell, sp);
+    psi.evaluate_batch(ws.set);
+
+    const std::vector<double> sites = hex_sites(cell, 4);
+    const std::span<const double> a = cell.vectors();
+    const double det_cell = a[0] * a[3] - a[1] * a[2];
+    const double b1[2] = {kTwoPi * a[3] / det_cell, -kTwoPi * a[2] / det_cell};
+    auto gauss = [&](const double* r, std::size_t I, double alpha) {
+        double d[2] = {r[0] - sites[I * 2], r[1] - sites[I * 2 + 1]};
+        cell.min_image(d);
+        return std::exp(-alpha * (d[0] * d[0] + d[1] * d[1]));
+    };
+    for (std::size_t w = 0; w < nw; ++w) {
+        auto at = [&](std::size_t p, double* r) {
+            r[0] = ws.set.positions()[(p * 2) * nw + w];
+            r[1] = ws.set.positions()[(p * 2 + 1) * nw + w];
+        };
+        Eigen::MatrixXd D(5, 5);
+        for (std::size_t i = 0; i < 5; ++i) {
+            double e[2];
+            at(i, e);
+            for (std::size_t j = 0; j < 4; ++j) {
+                double h[2];
+                at(5 + j, h);
+                double B = sp.epsilon;
+                for (std::size_t I = 0; I < 4; ++I)
+                    B += gauss(e, I, sp.alpha_e) * gauss(h, I, sp.alpha_h);
+                D(i, j) = B;
+            }
+            D(i, 4) = std::cos(b1[0] * e[0] + b1[1] * e[1]);
+        }
+        double laplace = 0.0;
+        for (std::size_t i = 0; i < 5; ++i) {
+            Eigen::MatrixXd minor(4, 4);
+            for (std::size_t r = 0, rr = 0; r < 5; ++r) {
+                if (r == i) continue;
+                for (std::size_t c = 0; c < 4; ++c) minor(rr, c) = D(r, c);
+                ++rr;
+            }
+            const double sign = ((i + 4) % 2 == 0) ? 1.0 : -1.0;
+            laplace += sign * D(i, 4) * minor.determinant();
+        }
+        CAPTURE(w);
+        CHECK(std::abs(laplace) == Catch::Approx(std::abs(D.determinant())).epsilon(1e-12));
+        CHECK(ws.set.log_psi()[w] == Catch::Approx(std::log(std::abs(laplace))).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("Localized pairing with unpaired orbitals: gradients, laplacians and parameter "
+          "derivatives match finite differences", "[pairing][localized][unpaired][derivatives]") {
+    const SimulationCell cell = hex_cell();
+    for (const UnbalancedSpec& sp : unbalanced_cases()) {
+        CAPTURE(sp.ne, sp.nh, sp.k.size());
+        const std::size_t nw = 3, np = sp.ne + sp.nh;
+        UnbalancedWalkers base(nw, cell, sp, 151);
+        TrialWavefunction psi = unbalanced_psi(cell, sp);
+        psi.evaluate_batch(base.set);
+        const double h = 2e-4;
+        for (std::size_t p = 0; p < np; ++p)
+            for (std::size_t d = 0; d < 2; ++d) {
+                auto log_at = [&](double e) {
+                    WalkerSet s = copy_positions(base.set, cell);
+                    for (std::size_t w = 0; w < nw; ++w) s.positions()[(p * 2 + d) * nw + w] += e;
+                    s.dist_tables().build_all(s.positions());
+                    TrialWavefunction q = unbalanced_psi(cell, sp);
+                    q.evaluate_batch(s);
+                    return std::vector<double>(s.log_psi().begin(), s.log_psi().end());
+                };
+                const auto up = log_at(h), dn = log_at(-h), up2 = log_at(h / 2), dn2 = log_at(-h / 2);
+                for (std::size_t w = 0; w < nw; ++w) {
+                    CAPTURE(p, d, w);
+                    const double l0 = base.set.log_psi()[w];
+                    const std::size_t idx = (p * 2 + d) * nw + w;
+                    const double g1 = (up[w] - dn[w]) / (2 * h), g2 = (up2[w] - dn2[w]) / h;
+                    const double l1 = (up[w] - 2 * l0 + dn[w]) / (h * h);
+                    const double l2 = (up2[w] - 2 * l0 + dn2[w]) / (h * h / 4);
+                    CHECK(base.set.gradients()[idx] ==
+                          Catch::Approx((4 * g2 - g1) / 3).epsilon(1e-7).margin(1e-7));
+                    CHECK(base.set.laplacians()[idx] ==
+                          Catch::Approx((4 * l2 - l1) / 3).epsilon(1e-4).margin(1e-4));
+                }
+            }
+
+        // Parameters: p0, p1, c2, L, alpha_e, alpha_h, epsilon (c0 fixed).
+        const WavefunctionComponent& comp = *psi.components()[0];
+        const std::size_t n_opt = comp.num_optimizable_params();
+        REQUIRE(n_opt == 7);
+        std::vector<double> derivs(n_opt * nw);
+        comp.compute_parameter_derivatives(base.set, derivs);
+        const std::size_t block = np * 2 * nw;
+        std::vector<double> dg(n_opt * block), dl(n_opt * block);
+        REQUIRE(comp.compute_parameter_gradient_derivatives(base.set, dg, dl));
+        const double hp = 1e-6;
+        std::size_t k = 0;
+        for (std::size_t i = 0; i < sp.orbital.size() + 3; ++i) {
+            if (i < sp.orbital.size() && sp.orbital_fixed[i]) continue;
+            CAPTURE(i);
+            auto eval = [&](double e) {
+                UnbalancedSpec v = sp;
+                if (i < sp.orbital.size()) v.orbital[i] += e;
+                else if (i == sp.orbital.size()) v.alpha_e += e;
+                else if (i == sp.orbital.size() + 1) v.alpha_h += e;
+                else v.epsilon += e;
+                WalkerSet s = copy_positions(base.set, cell);
+                TrialWavefunction q = unbalanced_psi(cell, v);
+                q.evaluate_batch(s);
+                return std::array<std::vector<double>, 3>{
+                    std::vector<double>(s.log_psi().begin(), s.log_psi().end()),
+                    std::vector<double>(q.components()[0]->grad_c().begin(),
+                                        q.components()[0]->grad_c().end()),
+                    std::vector<double>(q.components()[0]->lap_c().begin(),
+                                        q.components()[0]->lap_c().end())};
+            };
+            const auto up = eval(hp), dn = eval(-hp);
+            for (std::size_t w = 0; w < nw; ++w)
+                CHECK(derivs[k * nw + w] ==
+                      Catch::Approx((up[0][w] - dn[0][w]) / (2 * hp)).epsilon(1e-5).margin(1e-7));
+            for (std::size_t j = 0; j < block; ++j) {
+                CHECK(dg[k * block + j] ==
+                      Catch::Approx((up[1][j] - dn[1][j]) / (2 * hp)).epsilon(1e-5).margin(1e-6));
+                CHECK(dl[k * block + j] ==
+                      Catch::Approx((up[2][j] - dn[2][j]) / (2 * hp)).epsilon(1e-4).margin(1e-5));
+            }
+            ++k;
+        }
+    }
+}
+
+TEST_CASE("Localized pairing with unpaired orbitals approaches the plain pairing determinant "
+          "with the same orbitals as 1/epsilon", "[pairing][localized][unpaired][limit]") {
+    const SimulationCell cell = hex_cell();
+    for (UnbalancedSpec sp : unbalanced_cases()) {
+        CAPTURE(sp.ne, sp.nh);
+        const std::size_t nw = 3, npairs = std::min(sp.ne, sp.nh);
+        UnbalancedSpec plain = sp;
+        plain.localized = false;
+        UnbalancedWalkers ref(nw, cell, sp, 161, 1.0);
+        TrialWavefunction p = unbalanced_psi(cell, plain);
+        p.evaluate_batch(ref.set);
+        std::array<double, 2> worst{};
+        std::size_t k = 0;
+        for (const double eps : {1e7, 1e8}) {
+            sp.epsilon = eps;
+            UnbalancedWalkers s(nw, cell, sp, 161, 1.0);
+            TrialWavefunction loc = unbalanced_psi(cell, sp);
+            loc.evaluate_batch(s.set);
+            double diff = 0.0;
+            // Only the paired entries carry the factor ε (the χ_k do not).
+            for (std::size_t w = 0; w < nw; ++w)
+                diff = std::max(diff, std::abs(s.set.log_psi()[w] -
+                                               static_cast<double>(npairs) * std::log(eps) -
+                                               ref.set.log_psi()[w]));
+            for (std::size_t i = 0; i < ref.set.gradients().size(); ++i) {
+                diff = std::max(diff, std::abs(s.set.gradients()[i] - ref.set.gradients()[i]));
+                diff = std::max(diff, std::abs(s.set.laplacians()[i] - ref.set.laplacians()[i]));
+            }
+            worst[k++] = diff;
+        }
+        CAPTURE(worst[0], worst[1]);
+        CHECK(worst[0] < 1e-4);
+        CHECK(worst[1] < 0.2 * worst[0]);
+    }
+}
+
+TEST_CASE("Localized pairing with unpaired orbitals: accepted moves, crowds, clones, "
+          "permutations and shifted pairs agree with fresh evaluations",
+          "[pairing][localized][unpaired][sequence]") {
+    const SimulationCell cell = hex_cell();
+    for (const UnbalancedSpec& sp : unbalanced_cases()) {
+        CAPTURE(sp.ne, sp.nh);
+        const std::size_t np = sp.ne + sp.nh;
+        UnbalancedWalkers cur(5, cell, sp, 171);
+        TrialWavefunction psi = unbalanced_psi(cell, sp);
+        psi.evaluate_batch(cur.set);
+        WalkerSet& ws = cur.set;
+        numerics::Random rng(373);
+        for (std::size_t step = 0; step < 600; ++step) {
+            if (step == 250) {
+                const std::vector<std::size_t> src{4, 0, 0, 2, 1, 3};
+                ws.apply_permutation(src);
+                psi.permute_caches(src);
+                psi = psi.clone();
+            }
+            const std::size_t nw = ws.num_walkers(), p = (7 * step) % np;
+            std::vector<double> proposal(2 * nw);
+            for (std::size_t d = 0; d < 2; ++d)
+                for (std::size_t w = 0; w < nw; ++w)
+                    proposal[d * nw + w] = ws.positions()[(p * 2 + d) * nw + w]
+                                         + 0.3 * std::sin(0.71 * step + d + 3 * w);
+            ws.propose_move_batch(p, proposal);
+            psi.ratio_batch(ws, p, 0, nw / 2);
+            psi.ratio_batch(ws, p, nw / 2, nw);
+            metropolis(ws, rng);
+            auto accept = ws.accept_mask();
+            psi.apply_move_batch(ws, p, accept, 0, nw / 2);
+            psi.apply_move_batch(ws, p, accept, nw / 2, nw);
+            ws.apply_move(p, proposal, ws.new_grad(), ws.new_lap(), accept);
+            if (step % 75 == 74) {
+                CAPTURE(step);
+                WalkerSet fresh = copy_positions(ws, cell);
+                TrialWavefunction ref = unbalanced_psi(cell, sp);
+                ref.evaluate_batch(fresh);
+                require_close(ws.log_psi(), fresh.log_psi(), 1e-9);
+                require_close(ws.gradients(), fresh.gradients(), 1e-8);
+                require_close(ws.laplacians(), fresh.laplacians(), 1e-7);
+            }
+        }
+
+        // Shifted pairs, every row with every column (the extra particles
+        // included) against a fresh evaluation at the shifted configuration.
+        const std::size_t nw = ws.num_walkers();
+        WalkerSet now = copy_positions(ws, cell);
+        TrialWavefunction q0 = unbalanced_psi(cell, sp);
+        q0.evaluate_batch(now);
+        std::vector<double> shift(2 * nw);
+        for (std::size_t w = 0; w < nw; ++w) {
+            shift[w] = 0.4 + 0.3 * w;
+            shift[nw + w] = -0.7 + 0.2 * w;
+        }
+        std::vector<double> logs(sp.ne * sp.nh * nw, 0.0), phases(sp.ne * sp.nh * nw, 0.0);
+        q0.shifted_pair_ratios_batch(now, 0, sp.ne, sp.ne, np, shift, logs, phases);
+        for (std::size_t i = 0; i < sp.ne; ++i)
+            for (std::size_t j = 0; j < sp.nh; ++j) {
+                WalkerSet s = copy_positions(now, cell);
+                for (const std::size_t p : {i, sp.ne + j})
+                    for (std::size_t w = 0; w < nw; ++w) {
+                        double r[2] = {s.positions()[(p * 2) * nw + w] + shift[w],
+                                       s.positions()[(p * 2 + 1) * nw + w] + shift[nw + w]};
+                        cell.wrap(r);
+                        s.positions()[(p * 2) * nw + w] = r[0];
+                        s.positions()[(p * 2 + 1) * nw + w] = r[1];
+                    }
+                s.dist_tables().build_all(s.positions());
+                TrialWavefunction q = unbalanced_psi(cell, sp);
+                q.evaluate_batch(s);
+                for (std::size_t w = 0; w < nw; ++w) {
+                    CAPTURE(i, j, w);
+                    CHECK(logs[(i * sp.nh + j) * nw + w] ==
+                          Catch::Approx(s.log_psi()[w] - now.log_psi()[w]).epsilon(1e-8).margin(1e-8));
+                }
+            }
     }
 }

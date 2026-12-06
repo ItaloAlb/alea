@@ -67,9 +67,20 @@ namespace alea {
 // image.  Limits: ε = 0, φ = const, N = M gives det[A Bᵀ] = det A det B
 // (Cauchy–Binet), the crystal of two Gaussian Slater determinants on the same
 // sites; N < M at ε = 0 is a sum over N-site subsets (delocalized vacancies);
-// N > M needs ε > 0 (rank A Bᵀ ≤ M); ε → ∞ gives ε^N det φ, the plain pairing
+// N > M at ε = 0 puts two pairs on one site: for a constant (or separable) φ
+// the matrix has rank ≤ M and vanishes, a general φ keeps full rank, and ε is
+// given a floor > 0 there anyway; ε → ∞ gives ε^N det φ, the plain pairing
 // determinant.  Completing the square, a_I b_I localizes the pair centre of
 // mass (α_e e + α_h h)/(α_e + α_h) on R_I.
+//
+// Unpaired orbitals combine with the site factor as with φ alone: with K more
+// row particles (e.g. electrons) than column particles the block is
+// det[Φ(e_i, h_j) | χ_k(e_i)] (extra matrix columns), with K more column
+// particles det[Φ; χ_k(h_j)] (extra matrix rows).  The χ_k depend on no
+// parameter, so their entries are constants in α_e, α_h, ε and φ; an extra
+// matrix row χ_k(h_j) is its column particle's own function, so its
+// derivatives sit in gc_/lc_.  The number of pairs, min(N_rows, N_columns),
+// is the one compared with M.
 //
 // Spatial derivatives, per direction d (row e, column h; ∂ of φ is wrt Δ):
 //   ∂_e Φ = ∂φ B + φ B_e,          ∂²_e Φ = ∂²φ B + 2 ∂φ B_e + φ B_ee,
@@ -87,7 +98,7 @@ namespace alea {
 // The minimum-image fold neglects images down to exp(−α R_ws²) of the peak;
 // widths with more than kMaxSiteTail there are refused (an optimizer step is
 // clamped there through Parameter::lower_bound), so the condensate limit is
-// reached through ε, not α → 0.  Localized blocks have no unpaired orbitals.
+// reached through ε, not α → 0.
 class PairingDeterminant final : public WavefunctionComponent {
 public:
     struct Block {
@@ -110,8 +121,8 @@ public:
     // [α_e, α_h, ε] with a Localization.  Throws std::invalid_argument when a
     // block is unbalanced without the matching unpaired orbitals, a group
     // appears in two blocks, the parameter count does not match, or a
-    // localized block is unbalanced, has no sites, or has more rows than
-    // sites with ε that may reach 0.
+    // localized block has no sites, or more pairs than sites with ε that may
+    // reach 0.
     PairingDeterminant(PairOrbital orbital, std::vector<Block> blocks,
                        std::vector<Parameter> params,
                        std::optional<Localization> localization = std::nullopt);

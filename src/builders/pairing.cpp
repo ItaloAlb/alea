@@ -9,6 +9,7 @@
 // ε + Σ_I a_I(e) b_I(h) of a commensurate triangular lattice.
 #include "builders/wavefunction_builders.h"
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <stdexcept>
@@ -67,8 +68,11 @@ std::vector<std::vector<double>> pairing_localization_sites(
     std::vector<std::size_t> n_sites;
     std::size_t total = 0;
     for (const io::PairingBlockSpec& blk : spec.blocks) {
+        // Default: one site per pair, the smaller of the block's row and
+        // column counts (an unbalanced block's extra particles have no site).
         const std::size_t M = blk.n_sites ? static_cast<std::size_t>(*blk.n_sites)
-                                          : find_group(groups, blk.rows).size();
+                                          : std::min(find_group(groups, blk.rows).size(),
+                                                     find_group(groups, blk.columns).size());
         n_sites.push_back(M);
         total += M;
     }
@@ -176,16 +180,9 @@ std::unique_ptr<WavefunctionComponent> build_component(const io::PairingSpec& sp
         if (!spec.backflow.empty())
             throw std::runtime_error(label + ": `localization` cannot be combined with "
                                      "`backflow` (the site factor has no backflow chain rule)");
-        for (std::size_t b = 0; b < spec.blocks.size(); ++b) {
-            const io::PairingBlockSpec& blk = spec.blocks[b];
-            const std::string blabel = label + " block (" + blk.rows + ", " + blk.columns + ")";
-            if (!blk.unpaired_k.empty())
-                throw std::runtime_error(blabel + ": `localization` cannot be combined with "
-                                         "unpaired orbitals");
-            if (blocks[b].rows.size() != blocks[b].columns.size())
-                throw std::runtime_error(blabel + ": a localized block needs as many rows as "
-                                         "columns");
-        }
+        // Unbalanced blocks keep their `unpaired` orbitals: the extra matrix
+        // columns (rows) χ_o of the extra row (column) particles carry no
+        // site factor.  The determinant checks their count.
         PairingDeterminant::Localization L;
         L.sites = pairing_localization_sites(spec, ctx.groups, ctx.cell, ctx.dim, label);
         L.fold_radius = ctx.cell.ws_radius();

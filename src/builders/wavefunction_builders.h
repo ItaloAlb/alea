@@ -96,7 +96,8 @@ struct WavefunctionContext {
 
 // Sites of a localized pairing item, one list per block, [M_b * 2]: one
 // commensurate triangular lattice of Σ_b M_b sites (M_b = `n_sites`, or the
-// block's row count), block b taking the next M_b of them.  Needs a periodic
+// block's number of pairs, min(rows, columns)), block b taking the next M_b
+// of them.  Needs a periodic
 // 2-D hexagonal cell; `label` prefixes the errors.
 [[nodiscard]] std::vector<std::vector<double>> pairing_localization_sites(
     const io::PairingSpec& spec, const std::vector<ParticleGroup>& groups,

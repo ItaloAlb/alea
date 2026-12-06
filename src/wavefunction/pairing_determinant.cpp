@@ -96,22 +96,21 @@ PairingDeterminant::PairingDeterminant(PairOrbital orbital, std::vector<Block> b
                 blk.columns.name + ")";
             if (sites_[b].empty() || sites_[b].size() % dim != 0)
                 throw std::invalid_argument(label + " needs a list of sites");
-            if (shape_[b].n_rows != shape_[b].n_columns)
-                throw std::invalid_argument(label + " has " + std::to_string(shape_[b].n_rows) +
-                                            " rows and " + std::to_string(shape_[b].n_columns) +
-                                            " columns; the localized orbital needs as many of "
-                                            "each (no unpaired orbitals)");
             const std::size_t M = sites_[b].size() / dim;
             n_sites_.push_back(M);
             m_max_ = std::max(m_max_, M);
-            // N > M: rank(A Bᵀ) ≤ M, so det Φ vanishes identically at ε = 0.
+            // More pairs than sites at ε = 0 puts two pairs on one site.  For a
+            // constant (or separable) φ the pair block is A Bᵀ of rank ≤ M and
+            // its determinant vanishes identically; a general φ keeps full rank,
+            // but ε still gets a floor > 0 so that limit is never reached.
+            const std::size_t pairs = std::min(shape_[b].n_rows, shape_[b].n_columns);
             const bool eps_can_vanish = eps.is_fixed ? !(eps.value > 0.0) : !(eps.lower_bound > 0.0);
-            if (shape_[b].n_rows > M && eps_can_vanish)
+            if (pairs > M && eps_can_vanish)
                 throw std::invalid_argument(
-                    label + " has " + std::to_string(shape_[b].n_rows) + " pairs on " +
-                    std::to_string(M) + " sites; with epsilon = 0 the determinant then "
-                    "vanishes identically (rank <= number of sites), so epsilon needs a "
-                    "floor > 0 (epsilon_min)");
+                    label + " has " + std::to_string(pairs) + " pairs on " + std::to_string(M) +
+                    " sites; at epsilon = 0 two pairs then share a site, and for a constant "
+                    "or separable pair orbital the determinant vanishes identically (rank <= "
+                    "number of sites), so epsilon needs a floor > 0 (epsilon_min)");
         }
     }
     rebuild();
@@ -165,9 +164,11 @@ void PairingDeterminant::rebuild() {
             throw std::runtime_error("pairing determinant: epsilon must be finite and >= 0; got " +
                                      std::to_string(eps.value));
         for (std::size_t b = 0; b < blocks_.size(); ++b)
-            if (shape_[b].n_rows > n_sites_[b] && !(eps.value > 0.0))
+            if (std::min(shape_[b].n_rows, shape_[b].n_columns) > n_sites_[b] && !(eps.value > 0.0))
                 throw std::runtime_error("pairing determinant: epsilon = 0 with more pairs than "
-                                         "sites makes the determinant vanish identically");
+                                         "sites (two pairs on one site) is refused; for a "
+                                         "constant or separable pair orbital the determinant "
+                                         "vanishes identically there");
     }
     const std::size_t S = orbital_.n_stars();
     std::vector<double> p(S), c;
@@ -513,7 +514,8 @@ void PairingDeterminant::block_derivatives(WalkerSet& batch, std::size_t b, std:
             }
             store(blocks_[b].rows.first + a, d, grad, lap);
         }
-    // Column particle c, localized: its own stored derivatives (no extra rows).
+    // Column particle c, localized: its own stored derivatives, Φ entries and
+    // the extra rows χ_o(r_c) alike (both kept in gc_/lc_).
     if (localized_) {
         const double* Gc = gc_[b].data() + mat(b, w) * dim;
         const double* Lc = lc_[b].data() + mat(b, w) * dim;
@@ -589,6 +591,12 @@ void PairingDeterminant::evaluate_batch(WalkerSet& batch) {
                             const std::size_t e = (mat(b, w) + a * n + c) * dim + d;
                             g_[b][e] = unp_g_[(o * dim + d) * nw + w];
                             l_[b][e] = unp_l_[(o * dim + d) * nw + w];
+                            // Localized: an extra row χ_o(r_c) is its column
+                            // particle's own function, read from gc_/lc_.
+                            if (localized_ && s.extra_rows) {
+                                gc_[b][e] = unp_g_[(o * dim + d) * nw + w];
+                                lc_[b][e] = unp_l_[(o * dim + d) * nw + w];
+                            }
                         }
                     }
             }
@@ -723,8 +731,9 @@ void PairingDeterminant::ratio_batch(WalkerSet& batch, std::size_t p, std::size_
 
         double ratio = 0.0, scale = 0.0;
         for (std::size_t x = 0; x < n; ++x) {
-            if (localized_) {
-                // Every line entry pairs (no unpaired orbitals when localized).
+            if (localized_ && x < base) {
+                // A partner entry Φ; the extra entries (x ≥ base) are the
+                // unpaired orbitals, below, as for the plain orbital.
                 const std::size_t q = partners.first + x;
                 for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
                 const double* cq = cos_.data() + (w * n_slots_ + slot_[q]) * n_k_;
@@ -861,7 +870,7 @@ void PairingDeterminant::shifted_pair_ratios_batch(const WalkerSet& batch, std::
             double ratio = 0.0;
             for (std::size_t k = 0; k < n; ++k) {
                 double v;
-                if (localized_) {
+                if (localized_ && k < base) {
                     // Φ = φ B at r + s against the unmoved partner k.
                     const std::size_t q = partners.first + k;
                     for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
@@ -1121,17 +1130,20 @@ void PairingDeterminant::localized_line_update(const WalkerSet& batch, std::size
     //   column move: ∂_e Φ = ∂φ B + φ Σ ∂a_I(e) b′_I,   ∂²_e Φ = ∂²φ B + 2∂φ B_e + φ B_ee,
     // with φ, ∂φ, ∂²φ and B of the proposal and the partner's Gaussians
     // differentiated from their committed values.  Then the moved particle's
-    // Gaussians are committed.  O(n·M·dim), on acceptance only.
+    // Gaussians are committed.  O(n·M·dim), on acceptance only.  Only the
+    // partner entries: an unpaired entry χ_o of the moved particle has no
+    // particle on the other side (its own derivatives came with the line).
     const Shape& s = shape_[b];
     const Block& blk = blocks_[b];
     const std::size_t n = s.n, nw = nw_, dim = dim_;
+    const std::size_t n_partners = row ? s.n_columns : s.n_rows;
     const SimulationCell& cell = batch.cell();
     const std::span<const double> pos = batch.positions();
     const double* moved_v = pend_site_v_.data() + w * m_max_;
     double* G = (row ? gc_[b] : g_[b]).data() + mat(b, w) * dim;
     double* L = (row ? lc_[b] : l_[b]).data() + mat(b, w) * dim;
     double y[3] = {0.0, 0.0, 0.0}, grad[3], lap[3];
-    for (std::size_t x = 0; x < n; ++x) {
+    for (std::size_t x = 0; x < n_partners; ++x) {
         const std::size_t q = (row ? blk.columns.first : blk.rows.first) + x;
         for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
         weighted_site_derivatives(cell, b, y, row ? alpha_h() : alpha_e(),
@@ -1158,6 +1170,7 @@ std::size_t PairingDeterminant::walker_state_bytes() const noexcept {
     std::size_t per_walker = WavefunctionComponent::walker_state_bytes() / sizeof(double);
     for (const Shape& s : shape_) per_walker += s.n * s.n * (2 + 2 * dim_) + 2;
     per_walker += 2 * n_slots_ * n_k_;
+    // n = max(N_rows, N_columns): the unpaired lines are part of every matrix.
     if (localized_)
         for (std::size_t b = 0; b < shape_.size(); ++b)
             per_walker += shape_[b].n * shape_[b].n * 2 * dim_ +
