@@ -276,6 +276,21 @@ struct PairingBlockSpec {
     std::string                   unpaired_type;   // "plane_wave", or empty for none
     std::vector<std::vector<int>> unpaired_k;      // integer reciprocal indices, one per orbital
     std::vector<bool>             unpaired_sin;    // sin(k·r) instead of cos, per orbital
+    // Localization sites of the block (only with the item's `localization`):
+    // "triangular", the commensurate triangular lattice; n_sites of them
+    // (default: the number of row particles).
+    std::string                   sites;
+    std::optional<int>            n_sites;
+};
+
+// `localization:` of a pairing item: the site factor of the localized pair
+// orbital Φ(e, h) = φ(e − h) [ε + Σ_I exp(−α_e|e − R_I|²) exp(−α_h|h − R_I|²)].
+struct PairingLocalizationSpec {
+    double            alpha_e     = 0.0;   // row (electron) width, > 0
+    double            alpha_h     = 0.0;   // column (hole) width, > 0
+    double            epsilon     = 0.0;   // weight of the site-free channel, ≥ epsilon_min
+    double            epsilon_min = 0.0;   // optimizer floor of ε, ≥ 0
+    std::vector<bool> is_fixed;            // [alpha_e, alpha_h, epsilon]; empty → all fixed
 };
 
 // Pairing determinant, declared as `- pairing: { blocks: [...], orbital: {...} }`.
@@ -294,6 +309,8 @@ struct PairingSpec {
     // `backflow:` channels {group, from, ...} (empty → no backflow); every
     // row and column quasi-coordinate may be displaced.
     std::vector<BackflowSpec> backflow;
+    // Site factor of the pair orbital (absent → φ(r_row − r_column) alone).
+    std::optional<PairingLocalizationSpec> localization;
 };
 
 using WavefunctionItem = std::variant<JastrowSpec, SlaterSpec, MoireJastrowSpec,

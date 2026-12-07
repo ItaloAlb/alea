@@ -5,13 +5,17 @@
 // `- pairing:` items → PairingDeterminant: ψ = Π_b det φ(r_row − r_column),
 // one pair orbital φ (cosines over reciprocal stars + a cuspless cutoff
 // polynomial) shared by every block, and single-particle plane waves that
-// complete an unbalanced block.
+// complete an unbalanced block; with `localization`, φ times the site factor
+// ε + Σ_I a_I(e) b_I(h) of a commensurate triangular lattice.
 #include "builders/wavefunction_builders.h"
 
+#include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "wavefunction/backflow_pairing_determinant.h"
 #include "wavefunction/pairing_determinant.h"
@@ -57,6 +61,38 @@ std::unique_ptr<OrbitalSet> unpaired_orbitals(const io::PairingBlockSpec& blk,
 }
 
 }  // namespace
+
+std::vector<std::vector<double>> pairing_localization_sites(
+    const io::PairingSpec& spec, const std::vector<ParticleGroup>& groups,
+    const SimulationCell& cell, std::size_t dim, const std::string& label) {
+    std::vector<std::size_t> n_sites;
+    std::size_t total = 0;
+    for (const io::PairingBlockSpec& blk : spec.blocks) {
+        // Default: one site per pair, the smaller of the block's row and
+        // column counts (an unbalanced block's extra particles have no site).
+        const std::size_t M = blk.n_sites ? static_cast<std::size_t>(*blk.n_sites)
+                                          : std::min(find_group(groups, blk.rows).size(),
+                                                     find_group(groups, blk.columns).size());
+        n_sites.push_back(M);
+        total += M;
+    }
+    if (!cell.is_periodic() || dim != 2)
+        throw std::runtime_error(label + ": `sites: triangular` needs a periodic 2-D cell");
+    std::vector<double> all;
+    try {
+        all = commensurate_triangular_sites(cell, total);
+    } catch (const std::runtime_error& e) {
+        throw std::runtime_error(label + " localization: " + e.what());
+    }
+    std::vector<std::vector<double>> out;
+    std::size_t at = 0;
+    for (const std::size_t M : n_sites) {
+        out.emplace_back(all.begin() + static_cast<std::ptrdiff_t>(at * dim),
+                         all.begin() + static_cast<std::ptrdiff_t>((at + M) * dim));
+        at += M;
+    }
+    return out;
+}
 
 std::unique_ptr<WavefunctionComponent> build_component(const io::PairingSpec& spec,
                                                        const WavefunctionContext& ctx) {
@@ -133,10 +169,37 @@ std::unique_ptr<WavefunctionComponent> build_component(const io::PairingSpec& sp
         blocks.push_back(std::move(b));
     }
 
+    // Localized orbital Φ = φ(e − h) [ε + Σ_I a_I(e) b_I(h)]: one commensurate
+    // triangular lattice of Σ_b M_b sites, block b taking the next M_b of them
+    // (as a `slater` crystal splits its sites between spins).  Parameters
+    // [α_e, α_h, ε] follow the orbital's; α and ε move the nodes, so they are
+    // fixed unless `is_fixed` frees them.
+    std::optional<PairingDeterminant::Localization> localization;
+    if (spec.localization) {
+        const io::PairingLocalizationSpec& loc = *spec.localization;
+        if (!spec.backflow.empty())
+            throw std::runtime_error(label + ": `localization` cannot be combined with "
+                                     "`backflow` (the site factor has no backflow chain rule)");
+        // Unbalanced blocks keep their `unpaired` orbitals: the extra matrix
+        // columns (rows) χ_o of the extra row (column) particles carry no
+        // site factor.  The determinant checks their count.
+        PairingDeterminant::Localization L;
+        L.sites = pairing_localization_sites(spec, ctx.groups, ctx.cell, ctx.dim, label);
+        L.fold_radius = ctx.cell.ws_radius();
+        localization = std::move(L);
+        const auto fixed = [&](std::size_t k) { return loc.is_fixed.empty() || loc.is_fixed[k]; };
+        params.push_back(Parameter{"alpha_e", loc.alpha_e, fixed(0), /*sign_locked=*/true});
+        params.push_back(Parameter{"alpha_h", loc.alpha_h, fixed(1), /*sign_locked=*/true});
+        Parameter eps{"epsilon", loc.epsilon, fixed(2)};
+        eps.lower_bound = loc.epsilon_min;
+        params.push_back(eps);
+    }
+
     try {
         if (spec.backflow.empty()) {
             auto c = std::make_unique<PairingDeterminant>(std::move(*orbital), std::move(blocks),
-                                                          std::move(params));
+                                                          std::move(params),
+                                                          std::move(localization));
             if (periodic && poly) c->bound_cutoff(ctx.cell.ws_radius());
             return c;
         }

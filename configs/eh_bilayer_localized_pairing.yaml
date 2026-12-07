@@ -1,0 +1,92 @@
+# SPDX-FileCopyrightText: 2026 The Alea Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# ============================================================================
+# ELECTRON-HOLE BILAYER WITH A LOCALIZED PAIRING DETERMINANT
+#
+# 16 spin-polarized electrons in one layer and 16 holes in a parallel layer at
+# distance d = 1 (excitonic units, equal masses), in a hexagonal cell at
+# rs = 20, with Ewald-summed Coulomb interactions.
+#
+# The trial function is one pairing determinant whose entry is
+#
+#     Φ(e, h) = φ(e − h) [ε + Σ_I exp(−α_e|e − R_I|²) exp(−α_h|h − R_I|²)],
+#
+# over the 16 sites R_I of the triangular lattice commensurate with the cell
+# (16 = 4² is Loeschian; site spacing 38.1).  It contains two limits:
+#
+#   * ε = 0, φ constant: det A · det B, the crystal of two Gaussian Slater
+#     determinants on the same sites (Cauchy–Binet);
+#   * ε → ∞: ε^N det φ(e_i − h_j), the pairing determinant of López Ríos,
+#     Perali, Needs & Neilson, PRL 120, 177701 (2018).
+#
+# This example starts from the crystal side (ε = 0, with a compact pair
+# orbital φ) and frees φ, the two widths and ε for the linear optimizer.  The
+# widths cannot go below −ln(1e-6)/R_ws² = 0.0024 here (R_ws = 76.2, the
+# Wigner–Seitz inradius): beyond that the minimum-image Gaussians are no longer
+# exact, so a delocalized pair amplitude has to come from ε.
+#
+# Walkers start on the sites: electron i and hole i on site i, jittered by one
+# Gaussian width.
+# ============================================================================
+project:
+  name: eh_bilayer_localized_pairing
+  seed: 17
+  log: true
+  output: true
+
+system:
+  lattice:
+    type: periodic
+    dimension: 2
+    shape: hexagonal
+    rs: 20.0
+    ewald_tol: 1.0e-6
+  particles:
+    - { name: e, group: e, type: fermions, mass: 1.0, charge: -1, up: 16, down: 0 }
+    - { name: h, group: h, type: fermions, mass: 1.0, charge: +1, up: 16, down: 0, z: 1.0 }
+
+wavefunction:
+  - pairing:
+      blocks: [{ rows: e, columns: h, sites: triangular }]
+      # Compact pair: c0 (fixed, the scale), c2 free, cutoff 10 free.
+      orbital: { poly_order: 2, cutoff: 10.0, params: [1.0, 0.0],
+                 is_fixed: [true, false] }
+      localization: { alpha_e: 0.004, alpha_h: 0.004, epsilon: 0.0,
+                      is_fixed: [false, false, false] }
+  # Like-particle pairs get the P-wave cusp from the builder; the e–h pair
+  # never meets (d > 0), so its Jastrow is cuspless.
+  - jastrow: { type: drummond, pairs: [[e, e], [h, h]], params: [0.0], is_fixed: [false],
+               truncation: 3, cutoff: 60.0, cutoff_fixed: true }
+  - jastrow: { type: drummond, pair: [e, h], params: [0.0], is_fixed: [false],
+               truncation: 3, cutoff: 60.0, cutoff_fixed: true }
+
+hamiltonian:
+  terms:
+    - { type: coulomb, pair: [e, h], epsilon: 1.0 }
+
+qmc:
+  - method: optimizer
+    type: linear
+    parameters: all
+    max_iterations: 10
+    random_walk: metropolis
+    device: cpu
+    threads: 0
+    samples: 512
+    equilibration_blocks: 40
+    accumulation_blocks: 100
+    steps_per_block: 10
+    sub_steps: 2
+    time_step: 40.0
+  - method: vmc
+    random_walk: metropolis
+    device: cpu
+    threads: 0
+    samples: 512
+    equilibration_blocks: 40
+    accumulation_blocks: 200
+    steps_per_block: 10
+    sub_steps: 2
+    time_step: 40.0

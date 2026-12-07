@@ -456,6 +456,50 @@ TEST_CASE("parse_config reads a pairing determinant", "[parser][pairing]") {
                               "      orbital: {shells: 1} }\n"));
 }
 
+TEST_CASE("parse_config reads the localization of a pairing determinant", "[parser][pairing]") {
+    using Catch::Matchers::ContainsSubstring;
+    const std::string head = "wavefunction:\n  - pairing:\n      orbital: { shells: 1, params: [1] }\n";
+    const auto c = parse_config(head +
+        "      blocks: [{ rows: e, columns: h, sites: triangular, n_sites: 9 }]\n"
+        "      localization: { alpha_e: 0.5, alpha_h: 0.25, epsilon: 0.1, epsilon_min: 0.05,\n"
+        "                      is_fixed: [false, true, false] }\n");
+    const auto& p = std::get<alea::io::PairingSpec>(c.wavefunction.at(0));
+    CHECK(p.blocks[0].sites == "triangular");
+    REQUIRE(p.blocks[0].n_sites.has_value());
+    CHECK(*p.blocks[0].n_sites == 9);
+    REQUIRE(p.localization.has_value());
+    CHECK(p.localization->alpha_e == 0.5);
+    CHECK(p.localization->alpha_h == 0.25);
+    CHECK(p.localization->epsilon == 0.1);
+    CHECK(p.localization->epsilon_min == 0.05);
+    CHECK(p.localization->is_fixed == std::vector<bool>{false, true, false});
+
+    // Without the key the item is today's determinant.
+    const auto plain = parse_config(head + "      blocks: [{ rows: e, columns: h }]\n");
+    CHECK_FALSE(std::get<alea::io::PairingSpec>(plain.wavefunction.at(0)).localization);
+
+    const std::string sited = "      blocks: [{ rows: e, columns: h, sites: triangular }]\n";
+    CHECK_THROWS_WITH(parse_config(head + sited), ContainsSubstring("localization"));
+    CHECK_THROWS_WITH(parse_config(head + "      blocks: [{ rows: e, columns: h }]\n"
+                                          "      localization: { alpha_e: 1, alpha_h: 1 }\n"),
+                      ContainsSubstring("needs `sites:`"));
+    CHECK_THROWS_WITH(parse_config(head + "      blocks: [{ rows: e, columns: h, sites: square }]\n"
+                                          "      localization: { alpha_e: 1, alpha_h: 1 }\n"),
+                      ContainsSubstring("triangular"));
+    CHECK_THROWS_WITH(parse_config(head + sited + "      localization: { alpha_e: 1 }\n"),
+                      ContainsSubstring("alpha_h"));
+    CHECK_THROWS_WITH(parse_config(head + sited + "      localization: { alpha_e: 0, alpha_h: 1 }\n"),
+                      ContainsSubstring("> 0"));
+    CHECK_THROWS_WITH(parse_config(head + sited +
+                                   "      localization: { alpha_e: 1, alpha_h: 1, epsilon: 0.1,\n"
+                                   "                      epsilon_min: 0.2 }\n"),
+                      ContainsSubstring("epsilon must be >= epsilon_min"));
+    CHECK_THROWS_WITH(parse_config(head + sited +
+                                   "      localization: { alpha_e: 1, alpha_h: 1, is_fixed: [true] }\n"),
+                      ContainsSubstring("three entries"));
+    CHECK_THROWS(parse_config(head + sited + "      localization: { alpha_e: 1, alpha_h: 1, beta: 2 }\n"));
+}
+
 TEST_CASE("parse_config reads Coulomb hamiltonian terms", "[parser]") {
     auto c = parse_config(
         "hamiltonian:\n"

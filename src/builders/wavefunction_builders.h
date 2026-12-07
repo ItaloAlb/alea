@@ -94,6 +94,15 @@ struct WavefunctionContext {
                                                 const SimulationCell& cell,
                                                 std::size_t dim);
 
+// Sites of a localized pairing item, one list per block, [M_b * 2]: one
+// commensurate triangular lattice of Σ_b M_b sites (M_b = `n_sites`, or the
+// block's number of pairs, min(rows, columns)), block b taking the next M_b
+// of them.  Needs a periodic
+// 2-D hexagonal cell; `label` prefixes the errors.
+[[nodiscard]] std::vector<std::vector<double>> pairing_localization_sites(
+    const io::PairingSpec& spec, const std::vector<ParticleGroup>& groups,
+    const SimulationCell& cell, std::size_t dim, const std::string& label);
+
 // (a_M, theta0) of a moiré Jastrow: explicit, or inherited from the
 // Hamiltonian's `moire` term(s), which must then agree on the superlattice.
 [[nodiscard]] std::pair<double, double> moire_jastrow_geometry(

@@ -355,6 +355,14 @@ steps between measurements. `pairs` needs every factor of $\psi_T$ to supply
 pair ratios (pairing and Slater determinants, Drummond Jastrow). PIMC refuses
 this kind: it has no $\psi_T$; use `momentum_distribution`.
 
+A localized pairing determinant (`pairing` with `localization`) supplies pair
+ratios too. Its trial function is not translation invariant, so the plateau of
+$n_c$ measures the pair coherence that survives the crystalline order of the
+site factor: for a commensurate crystal ($\varepsilon = 0$, one pair per site)
+it is expected to decay with $r$, and a site-free channel ($\varepsilon > 0$)
+or vacancies can open a plateau. That is an expectation to be measured, not a
+property of the estimator.
+
 ### `momentum_distribution`: $n(r)$ and $n(k)$ (PIMC worm)
 
 Off-diagonal, measured on the open paths of a PIMC worm (Boninsegni,

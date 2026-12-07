@@ -120,16 +120,26 @@ void write_config_snapshot(const std::string& source_yaml_path,
                     mj["params"] = flow_sequence(vals.begin(), vals.end());
                 } else if (YAML::Node pr = item["pairing"]) {
                     // [p.., c_0, c_2..c_M] then L when there is a polynomial,
-                    // then each backflow channel's coefficients and L; these
-                    // set the NODES, so the snapshot must replay them.
+                    // then [alpha_e, alpha_h, epsilon] when localized, or each
+                    // backflow channel's coefficients and L (the builder
+                    // refuses both together); these set the NODES, so the
+                    // snapshot must replay them.
                     YAML::Node backflow = pr["backflow"];
                     std::size_t n_backflow = 0;
                     if (backflow)
                         for (const YAML::Node& ch : backflow)
                             n_backflow += (ch["params"] ? ch["params"].size() : 0) + 1;
-                    if (vals.size() < n_backflow) continue;
+                    YAML::Node localization = pr["localization"];
+                    const std::size_t n_tail = n_backflow + (localization ? 3 : 0);
+                    if (vals.size() < n_tail) continue;
+                    if (localization) {
+                        const auto at = vals.end() - 3;
+                        localization["alpha_e"] = *at;
+                        localization["alpha_h"] = *(at + 1);
+                        localization["epsilon"] = *(at + 2);
+                    }
                     const auto orbital_end =
-                        vals.end() - static_cast<std::ptrdiff_t>(n_backflow);
+                        vals.end() - static_cast<std::ptrdiff_t>(n_tail);
                     YAML::Node orb = pr["orbital"];
                     const bool poly =
                         orb["poly_order"] && orb["poly_order"].as<int>() >= 1;

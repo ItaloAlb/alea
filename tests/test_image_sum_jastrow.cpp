@@ -307,6 +307,29 @@ TEST_CASE("an optimizer step keeps a sign-locked parameter's sign",
     CHECK(alea::stepped_value(free_p, 0.5) == Catch::Approx(0.2));
 }
 
+TEST_CASE("an optimizer step is clamped at a lower bound and can leave it",
+          "[image_sum][optimizer]") {
+    // An additive weight ε ≥ 0: a step below 0 lands on 0, and a parameter
+    // sitting exactly on its bound moves off it with an inward step (a
+    // sign-locked one could not: 0·exp(Δθ) = 0).
+    Parameter eps{"epsilon", 0.1, false};
+    eps.lower_bound = 0.0;
+    CHECK(alea::stepped_value(eps, -0.5) == 0.0);
+    CHECK(alea::stepped_value(eps, 0.2) == Catch::Approx(0.3));
+    eps.value = 0.0;
+    CHECK(alea::stepped_value(eps, 0.25) == Catch::Approx(0.25));
+    CHECK(alea::stepped_value(eps, -0.25) == 0.0);
+
+    // A sign-locked width with a floor: the multiplicative step is clamped
+    // from below, and an upper bound still clamps from above.
+    Parameter alpha{"alpha", 2.0, false, true};
+    alpha.lower_bound = 1.5;
+    alpha.upper_bound = 3.0;
+    CHECK(alea::stepped_value(alpha, std::log(0.5)) == 1.5);
+    CHECK(alea::stepped_value(alpha, std::log(1.2)) == Catch::Approx(2.4));
+    CHECK(alea::stepped_value(alpha, std::log(4.0)) == 3.0);
+}
+
 TEST_CASE("image-summed Pade setup cost", "[.timing]") {
     // Hidden ([.]) — run by name to see what the split costs.
     const SimulationCell cell = hexagonal(5.0);

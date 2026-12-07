@@ -37,17 +37,22 @@ struct Parameter {
     // Largest value an optimizer step may give it (a cutoff held within the
     // Wigner–Seitz inradius); the step is clamped there, see stepped_value.
     double      upper_bound = std::numeric_limits<double>::infinity();
+    // Smallest value an optimizer step may give it: a weight that must stay
+    // ≥ 0 but may sit exactly at 0 (additive, unlike sign_locked, which can
+    // never reach 0), or a width held where its minimum-image fold is exact.
+    double      lower_bound = -std::numeric_limits<double>::infinity();
 };
 
 // The value after an optimizer step: additive, or multiplicative for a
-// sign-locked parameter (Δθ in p = s·exp(θ) gives p·exp(Δθ)), then clamped at
-// upper_bound.  A step past the bound becomes the step to it; the optimizer
-// scores every candidate by correlated sampling at the parameters actually
-// applied, so a clamped step that raises the energy significantly is refused
-// like any other.
+// sign-locked parameter (Δθ in p = s·exp(θ) gives p·exp(Δθ)), then clamped to
+// [lower_bound, upper_bound].  A step past a bound becomes the step to it; the
+// optimizer scores every candidate by correlated sampling at the parameters
+// actually applied, so a clamped step that raises the energy significantly is
+// refused like any other.  A parameter sitting on a bound leaves it with the
+// next step pointing inward.
 [[nodiscard]] inline double stepped_value(const Parameter& p, double step) noexcept {
     const double value = p.sign_locked ? p.value * std::exp(step) : p.value + step;
-    return std::min(value, p.upper_bound);
+    return std::max(std::min(value, p.upper_bound), p.lower_bound);
 }
 
 // Base class for a single factor in the trial wavefunction ψ = Π_c ψ_c.

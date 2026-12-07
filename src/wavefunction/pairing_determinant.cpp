@@ -28,10 +28,12 @@ using RowMatrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::R
 }  // namespace
 
 PairingDeterminant::PairingDeterminant(PairOrbital orbital, std::vector<Block> blocks,
-                                       std::vector<Parameter> params)
+                                       std::vector<Parameter> params,
+                                       std::optional<Localization> localization)
     : orbital_(std::move(orbital)), blocks_(std::move(blocks)), params_(std::move(params)) {
     if (blocks_.empty()) throw std::invalid_argument("pairing determinant: no block");
-    const std::size_t n_par = orbital_.n_stars() + orbital_.n_poly_params();
+    n_orbital_params_ = orbital_.n_stars() + orbital_.n_poly_params();
+    const std::size_t n_par = n_orbital_params_ + (localization ? 3 : 0);
     if (params_.size() != n_par)
         throw std::invalid_argument("pairing determinant: " + std::to_string(params_.size()) +
                                     " parameters for an orbital that has " +
@@ -62,16 +64,71 @@ PairingDeterminant::PairingDeterminant(PairOrbital orbital, std::vector<Block> b
         }
         shape_.push_back(s);
     }
+
+    if (localization) {
+        const std::size_t dim = orbital_.dim();
+        if (localization->sites.size() != blocks_.size())
+            throw std::invalid_argument("pairing determinant: " +
+                                        std::to_string(localization->sites.size()) +
+                                        " site lists for " + std::to_string(blocks_.size()) +
+                                        " blocks");
+        localized_ = true;
+        sites_ = std::move(localization->sites);
+        fold_radius_ = localization->fold_radius;
+        Parameter& alpha_row = params_[n_orbital_params_];
+        Parameter& alpha_col = params_[n_orbital_params_ + 1];
+        Parameter& eps = params_[n_orbital_params_ + 2];
+        // α > 0 always (multiplicative steps); under PBC the fold is exact up
+        // to exp(−α R_ws²) ≤ kMaxSiteTail, so an optimizer step is clamped
+        // there.  ε ≥ 0 always: a negative weight would put a node into B.
+        if (fold_radius_ > 0.0)
+            alpha_floor_ = -std::log(kMaxSiteTail) / (fold_radius_ * fold_radius_);
+        for (Parameter* a : {&alpha_row, &alpha_col}) {
+            a->sign_locked = true;
+            a->lower_bound = std::max(a->lower_bound, alpha_floor_);
+        }
+        eps.sign_locked = false;
+        eps.lower_bound = std::max(eps.lower_bound, 0.0);
+        for (std::size_t b = 0; b < blocks_.size(); ++b) {
+            const Block& blk = blocks_[b];
+            const std::string label =
+                "pairing determinant: localized block (" + blk.rows.name + ", " +
+                blk.columns.name + ")";
+            if (sites_[b].empty() || sites_[b].size() % dim != 0)
+                throw std::invalid_argument(label + " needs a list of sites");
+            const std::size_t M = sites_[b].size() / dim;
+            n_sites_.push_back(M);
+            m_max_ = std::max(m_max_, M);
+            // More pairs than sites at ε = 0 puts two pairs on one site.  For a
+            // constant (or separable) φ the pair block is A Bᵀ of rank ≤ M and
+            // its determinant vanishes identically; a general φ keeps full rank,
+            // but ε still gets a floor > 0 so that limit is never reached.
+            const std::size_t pairs = std::min(shape_[b].n_rows, shape_[b].n_columns);
+            const bool eps_can_vanish = eps.is_fixed ? !(eps.value > 0.0) : !(eps.lower_bound > 0.0);
+            if (pairs > M && eps_can_vanish)
+                throw std::invalid_argument(
+                    label + " has " + std::to_string(pairs) + " pairs on " + std::to_string(M) +
+                    " sites; at epsilon = 0 two pairs then share a site, and for a constant "
+                    "or separable pair orbital the determinant vanishes identically (rank <= "
+                    "number of sites), so epsilon needs a floor > 0 (epsilon_min)");
+        }
+    }
     rebuild();
 }
 
 PairingDeterminant::PairingDeterminant(const PairingDeterminant& o)
     : WavefunctionComponent(o), orbital_(o.orbital_), shape_(o.shape_), params_(o.params_),
-      max_cutoff_(o.max_cutoff_), nw_(o.nw_), np_(o.np_), dim_(o.dim_), n_max_(o.n_max_),
+      n_orbital_params_(o.n_orbital_params_), max_cutoff_(o.max_cutoff_),
+      localized_(o.localized_), sites_(o.sites_), n_sites_(o.n_sites_), m_max_(o.m_max_),
+      fold_radius_(o.fold_radius_), alpha_floor_(o.alpha_floor_), nw_(o.nw_), np_(o.np_), dim_(o.dim_), n_max_(o.n_max_),
       n_k_(o.n_k_), n_slots_(o.n_slots_), slot_(o.slot_), d_(o.d_), a_(o.a_), g_(o.g_),
       l_(o.l_), log_(o.log_), updates_(o.updates_), cos_(o.cos_), sin_(o.sin_),
+      gc_(o.gc_), lc_(o.lc_), site_v_(o.site_v_),
       pend_v_(o.pend_v_), pend_g_(o.pend_g_), pend_l_(o.pend_l_), pend_r_(o.pend_r_), pend_scale_(o.pend_scale_),
       pend_cos_(o.pend_cos_), pend_sin_(o.pend_sin_), work_(o.work_), line_(o.line_),
+      pend_site_v_(o.pend_site_v_), pend_site_g_(o.pend_site_g_), pend_site_l_(o.pend_site_l_),
+      pend_phi_(o.pend_phi_), pend_dphi_(o.pend_dphi_), pend_d2phi_(o.pend_d2phi_),
+      pend_b_(o.pend_b_), eval_site_(o.eval_site_),
       unp_v_(o.unp_v_), unp_g_(o.unp_g_), unp_l_(o.unp_l_) {
     blocks_.reserve(o.blocks_.size());
     for (const Block& b : o.blocks_)
@@ -79,6 +136,40 @@ PairingDeterminant::PairingDeterminant(const PairingDeterminant& o)
 }
 
 void PairingDeterminant::rebuild() {
+    if (localized_) {
+        // An optimizer step, not a config error: reported like the cutoff
+        // refusal below (the bounds keep the optimizer itself inside).
+        for (std::size_t k = 0; k < 2; ++k) {
+            const Parameter& a = params_[n_orbital_params_ + k];
+            if (!(std::isfinite(a.value) && a.value > 0.0))
+                throw std::runtime_error("pairing determinant: " + a.name +
+                                         " must be finite and > 0; got " +
+                                         std::to_string(a.value));
+            // Compared with the floor itself, not with exp(−α R²) > tol: an
+            // optimizer step clamped exactly onto the floor must pass, and the
+            // exponential of the floor rounds to either side of tol.
+            if (a.value < alpha_floor_) {
+                const double tail = std::exp(-a.value * fold_radius_ * fold_radius_);
+                throw std::runtime_error(
+                    "pairing determinant: " + a.name + " = " + std::to_string(a.value) +
+                    " leaves exp(-alpha R_WS^2) = " + std::to_string(tail) +
+                    " of a site Gaussian at the Wigner-Seitz boundary (R_WS = " +
+                    std::to_string(fold_radius_) + "), where its minimum image "
+                    "flips; at most " + std::to_string(kMaxSiteTail) + " is accepted.  "
+                    "Localize more (larger alpha) or use a larger cell.");
+            }
+        }
+        const Parameter& eps = params_[n_orbital_params_ + 2];
+        if (!(std::isfinite(eps.value) && eps.value >= 0.0))
+            throw std::runtime_error("pairing determinant: epsilon must be finite and >= 0; got " +
+                                     std::to_string(eps.value));
+        for (std::size_t b = 0; b < blocks_.size(); ++b)
+            if (std::min(shape_[b].n_rows, shape_[b].n_columns) > n_sites_[b] && !(eps.value > 0.0))
+                throw std::runtime_error("pairing determinant: epsilon = 0 with more pairs than "
+                                         "sites (two pairs on one site) is refused; for a "
+                                         "constant or separable pair orbital the determinant "
+                                         "vanishes identically there");
+    }
     const std::size_t S = orbital_.n_stars();
     std::vector<double> p(S), c;
     for (std::size_t s = 0; s < S; ++s) p[s] = params_[s].value;
@@ -111,6 +202,94 @@ void PairingDeterminant::trig(const double* x, double* c, double* s) const noexc
         for (std::size_t d = 0; d < dim_; ++d) phase += k[d] * x[d];
         c[i] = std::cos(phase);
         s[i] = std::sin(phase);
+    }
+}
+
+void PairingDeterminant::site_gaussians(const SimulationCell& cell, std::size_t b,
+                                        const double* x, double alpha, double* v, double* g,
+                                        double* l, double* cv, double* cg, double* cl) const {
+    // a = exp(−α|x|²), x = r − R_I folded:
+    //   ∂_d a = −2α x_d a,  ∂²_d a = (4α² x_d² − 2α) a;
+    // c = ∂a/∂α = −|x|² a,
+    //   ∂_d c = −2 x_d a + 2α |x|² x_d a,
+    //   ∂²_d c = −2a + 8α x_d² a + |x|² (2α − 4α² x_d²) a.
+    const std::size_t M = n_sites_[b], dim = dim_;
+    const double* R = sites_[b].data();
+    const bool periodic = cell.is_periodic();
+    double del[3] = {0.0, 0.0, 0.0};
+    for (std::size_t I = 0; I < M; ++I) {
+        for (std::size_t d = 0; d < dim; ++d) del[d] = x[d] - R[I * dim + d];
+        if (periodic) cell.min_image(del);
+        double r2 = 0.0;
+        for (std::size_t d = 0; d < dim; ++d) r2 += del[d] * del[d];
+        const double a = std::exp(-alpha * r2);
+        v[I] = a;
+        if (cv) cv[I] = -r2 * a;
+        for (std::size_t d = 0; d < dim; ++d) {
+            const double xd = del[d];
+            if (g) g[d * M + I] = -2.0 * alpha * xd * a;
+            if (l) l[d * M + I] = (4.0 * alpha * alpha * xd * xd - 2.0 * alpha) * a;
+            if (cg) cg[d * M + I] = (-2.0 * xd + 2.0 * alpha * r2 * xd) * a;
+            if (cl)
+                cl[d * M + I] = (-2.0 + 8.0 * alpha * xd * xd +
+                                 r2 * (2.0 * alpha - 4.0 * alpha * alpha * xd * xd)) * a;
+        }
+    }
+}
+
+void PairingDeterminant::weighted_site_derivatives(const SimulationCell& cell, std::size_t b,
+                                                   const double* x, double alpha,
+                                                   const double* s_v, const double* weight,
+                                                   double* grad, double* lap) const {
+    // Σ_I w_I ∂_d s_I and Σ_I w_I ∂²_d s_I, with ∂_d s = −2α x_d s and
+    // ∂²_d s = (4α² x_d² − 2α) s from the stored s_I (no exp).
+    const std::size_t M = n_sites_[b], dim = dim_;
+    const double* R = sites_[b].data();
+    const bool periodic = cell.is_periodic();
+    for (std::size_t d = 0; d < dim; ++d) grad[d] = lap[d] = 0.0;
+    double del[3] = {0.0, 0.0, 0.0};
+    for (std::size_t I = 0; I < M; ++I) {
+        const double ws = weight[I] * s_v[I];
+        for (std::size_t d = 0; d < dim; ++d) del[d] = x[d] - R[I * dim + d];
+        if (periodic) cell.min_image(del);
+        for (std::size_t d = 0; d < dim; ++d) {
+            grad[d] += -2.0 * alpha * del[d] * ws;
+            lap[d]  += (4.0 * alpha * alpha * del[d] * del[d] - 2.0 * alpha) * ws;
+        }
+    }
+}
+
+PairingDeterminant::SiteSums PairingDeterminant::site_sums(
+    std::size_t M, double eps, const double* r_v, const double* r_g, const double* r_l,
+    const double* s_v, const double* s_g, const double* s_l) const noexcept {
+    SiteSums s;
+    double b = 0.0;
+    for (std::size_t I = 0; I < M; ++I) b += r_v[I] * s_v[I];
+    s.b = eps + b;
+    for (std::size_t d = 0; d < dim_; ++d) {
+        double be = 0.0, bee = 0.0, bh = 0.0, bhh = 0.0;
+        if (r_g) for (std::size_t I = 0; I < M; ++I) be  += r_g[d * M + I] * s_v[I];
+        if (r_l) for (std::size_t I = 0; I < M; ++I) bee += r_l[d * M + I] * s_v[I];
+        if (s_g) for (std::size_t I = 0; I < M; ++I) bh  += r_v[I] * s_g[d * M + I];
+        if (s_l) for (std::size_t I = 0; I < M; ++I) bhh += r_v[I] * s_l[d * M + I];
+        s.be[d] = be;
+        s.bee[d] = bee;
+        s.bh[d] = bh;
+        s.bhh[d] = bhh;
+    }
+    return s;
+}
+
+void PairingDeterminant::combine(double f, const double* df, const double* d2f,
+                                 const SiteSums& s, double* value, double* grad_e,
+                                 double* lap_e, double* grad_h, double* lap_h) const noexcept {
+    // Φ = f B; f depends on Δ = e − h, so ∂_h f = −∂f and ∂²_h f = ∂²f.
+    if (value) *value = f * s.b;
+    for (std::size_t d = 0; d < dim_; ++d) {
+        if (grad_e) grad_e[d] = df[d] * s.b + f * s.be[d];
+        if (lap_e)  lap_e[d]  = d2f[d] * s.b + 2.0 * df[d] * s.be[d] + f * s.bee[d];
+        if (grad_h) grad_h[d] = -df[d] * s.b + f * s.bh[d];
+        if (lap_h)  lap_h[d]  = d2f[d] * s.b - 2.0 * df[d] * s.bh[d] + f * s.bhh[d];
     }
 }
 
@@ -205,6 +384,40 @@ void PairingDeterminant::size_state(std::size_t nw, std::size_t np, std::size_t 
     unp_v_.assign(n_unp * nw, 0.0);
     unp_g_.assign(n_unp * dim * nw, 0.0);
     unp_l_.assign(n_unp * dim * nw, 0.0);
+
+    if (localized_) {
+        if (sites_.front().size() / n_sites_.front() != dim)
+            throw std::invalid_argument("pairing determinant: the sites are " +
+                                        std::to_string(sites_.front().size() / n_sites_.front()) +
+                                        "-D but the batch is " + std::to_string(dim) + "-D");
+        gc_.resize(B);
+        lc_.resize(B);
+        site_v_.resize(B);
+        std::size_t n_line_max = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::size_t n2 = shape_[b].n * shape_[b].n;
+            const std::size_t n_line = shape_[b].n_rows + shape_[b].n_columns;
+            gc_[b].assign(nw * n2 * dim, 0.0);
+            lc_[b].assign(nw * n2 * dim, 0.0);
+            site_v_[b].assign(nw * n_line * n_sites_[b], 0.0);
+            n_line_max = std::max(n_line_max, n_line);
+        }
+        eval_site_.assign(n_line_max * (1 + 2 * dim) * m_max_, 0.0);
+    }
+    size_pending();
+}
+
+// Proposal scratch of the localized orbital, per walker (not carried by
+// permute_caches).
+void PairingDeterminant::size_pending() {
+    if (!localized_) return;
+    pend_site_v_.assign(nw_ * m_max_, 0.0);
+    pend_site_g_.assign(nw_ * dim_ * m_max_, 0.0);
+    pend_site_l_.assign(nw_ * dim_ * m_max_, 0.0);
+    pend_phi_.assign(nw_ * n_max_, 0.0);
+    pend_dphi_.assign(nw_ * n_max_ * dim_, 0.0);
+    pend_d2phi_.assign(nw_ * n_max_ * dim_, 0.0);
+    pend_b_.assign(nw_ * n_max_, 0.0);
 }
 
 void PairingDeterminant::prepare(std::size_t nw, std::size_t np, std::size_t dim) {
@@ -231,6 +444,11 @@ void PairingDeterminant::permute_caches(std::span<const std::size_t> src) {
         permute(l_[b], n2 * dim_);
         permute(log_[b], 1);
         permute(updates_[b], 1);
+        if (localized_) {
+            permute(gc_[b], n2 * dim_);
+            permute(lc_[b], n2 * dim_);
+            permute(site_v_[b], (shape_[b].n_rows + shape_[b].n_columns) * n_sites_[b]);
+        }
     }
     permute(cos_, n_slots_ * n_k_);
     permute(sin_, n_slots_ * n_k_);
@@ -251,6 +469,7 @@ void PairingDeterminant::permute_caches(std::span<const std::size_t> src) {
     unp_v_.assign(n_unp * nw_, 0.0);
     unp_g_.assign(n_unp * dim_ * nw_, 0.0);
     unp_l_.assign(n_unp * dim_ * nw_, 0.0);
+    size_pending();
 }
 
 double PairingDeterminant::rebuild_inverse(std::size_t b, std::size_t w) {
@@ -295,6 +514,23 @@ void PairingDeterminant::block_derivatives(WalkerSet& batch, std::size_t b, std:
             }
             store(blocks_[b].rows.first + a, d, grad, lap);
         }
+    // Column particle c, localized: its own stored derivatives, Φ entries and
+    // the extra rows χ_o(r_c) alike (both kept in gc_/lc_).
+    if (localized_) {
+        const double* Gc = gc_[b].data() + mat(b, w) * dim;
+        const double* Lc = lc_[b].data() + mat(b, w) * dim;
+        for (std::size_t c = 0; c < s.n_columns; ++c)
+            for (std::size_t d = 0; d < dim; ++d) {
+                double grad = 0.0, lap = 0.0;
+                for (std::size_t a = 0; a < n; ++a) {
+                    const double inv = A[c * n + a];
+                    grad += inv * Gc[(a * n + c) * dim + d];
+                    lap  += inv * Lc[(a * n + c) * dim + d];
+                }
+                store(blocks_[b].columns.first + c, d, grad, lap);
+            }
+        return;
+    }
     // Column particle c: φ entries depend on it through −∂φ (G holds the
     // row-owner derivative); extra rows χ_o(r_c) are its own.
     for (std::size_t c = 0; c < s.n_columns; ++c)
@@ -355,9 +591,60 @@ void PairingDeterminant::evaluate_batch(WalkerSet& batch) {
                             const std::size_t e = (mat(b, w) + a * n + c) * dim + d;
                             g_[b][e] = unp_g_[(o * dim + d) * nw + w];
                             l_[b][e] = unp_l_[(o * dim + d) * nw + w];
+                            // Localized: an extra row χ_o(r_c) is its column
+                            // particle's own function, read from gc_/lc_.
+                            if (localized_ && s.extra_rows) {
+                                gc_[b][e] = unp_g_[(o * dim + d) * nw + w];
+                                lc_[b][e] = unp_l_[(o * dim + d) * nw + w];
+                            }
                         }
                     }
             }
+        }
+
+        if (localized_) {
+            // Φ = φ B: every particle's Gaussians (and derivatives) once per
+            // walker, then O(M·dim) per entry.  Rows take α_e, columns α_h.
+            const std::size_t M = n_sites_[b], n_line = s.n_rows + s.n_columns;
+            const std::size_t stride = (1 + 2 * dim) * M;
+            const double ae = alpha_e(), ah = alpha_h(), eps = epsilon();
+            double f, df[3], d2f[3];
+            for (std::size_t w = 0; w < nw; ++w) {
+                for (std::size_t j = 0; j < n_line; ++j) {
+                    const bool row = j < s.n_rows;
+                    const std::size_t q = row ? blk.rows.first + j : blk.columns.first + (j - s.n_rows);
+                    position(q, w, x);
+                    double* v = eval_site_.data() + j * stride;
+                    site_gaussians(cell, b, x, row ? ae : ah, v, v + M, v + M + dim * M, nullptr,
+                                   nullptr, nullptr);
+                    std::copy_n(v, M, site_values(b, w, j));
+                }
+                for (std::size_t a = 0; a < s.n_rows; ++a) {
+                    const std::size_t qa = blk.rows.first + a;
+                    position(qa, w, x);
+                    const double* ca = cos_.data() + (w * n_slots_ + slot_[qa]) * n_k_;
+                    const double* sa = sin_.data() + (w * n_slots_ + slot_[qa]) * n_k_;
+                    const double* rv = eval_site_.data() + a * stride;
+                    for (std::size_t c = 0; c < s.n_columns; ++c) {
+                        const std::size_t qc = blk.columns.first + c;
+                        position(qc, w, y);
+                        const double* cc = cos_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
+                        const double* sc = sin_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
+                        entry(cell, x, y, ca, sa, cc, sc, f, df, d2f);
+                        const double* sv = eval_site_.data() + (s.n_rows + c) * stride;
+                        const SiteSums sums = site_sums(M, eps, rv, rv + M, rv + M + dim * M, sv,
+                                                        sv + M, sv + M + dim * M);
+                        const std::size_t e = mat(b, w) + a * n + c;
+                        combine(f, df, d2f, sums, &d_[b][e], g_[b].data() + e * dim,
+                                l_[b].data() + e * dim, gc_[b].data() + e * dim,
+                                lc_[b].data() + e * dim);
+                    }
+                }
+                log_[b][w] = rebuild_inverse(b, w);
+                log_psi_c_[w] += log_[b][w];
+                block_derivatives(batch, b, w, false, npos);
+            }
+            continue;
         }
 
         for (std::size_t w = 0; w < nw; ++w) {
@@ -427,9 +714,50 @@ void PairingDeterminant::ratio_batch(WalkerSet& batch, std::size_t p, std::size_
         double* lm = pend_l_.data() + w * n_max_ * dim;
         const double* A = a_[b].data() + mat(b, w);
 
+        // Localized: the moving particle's Gaussians with their derivatives;
+        // the partners' come from the committed values (only B needs them).
+        double* psv = nullptr;
+        double* psg = nullptr;
+        double* psl = nullptr;
+        std::size_t M = 0;
+        if (localized_) {
+            M = n_sites_[b];
+            psv = pend_site_v_.data() + w * m_max_;
+            psg = pend_site_g_.data() + w * dim * m_max_;
+            psl = pend_site_l_.data() + w * dim * m_max_;
+            site_gaussians(cell, b, xp, loc.row ? alpha_e() : alpha_h(), psv, psg, psl, nullptr,
+                           nullptr, nullptr);
+        }
+
         double ratio = 0.0, scale = 0.0;
         for (std::size_t x = 0; x < n; ++x) {
-            if (x < base) {
+            if (localized_ && x < base) {
+                // A partner entry Φ; the extra entries (x ≥ base) are the
+                // unpaired orbitals, below, as for the plain orbital.
+                const std::size_t q = partners.first + x;
+                for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
+                const double* cq = cos_.data() + (w * n_slots_ + slot_[q]) * n_k_;
+                const double* sq = sin_.data() + (w * n_slots_ + slot_[q]) * n_k_;
+                const double* sv = site_values(b, w, loc.row ? s.n_rows + x : x);
+                double* f = pend_phi_.data() + w * n_max_ + x;
+                double* df = pend_dphi_.data() + (w * n_max_ + x) * dim;
+                double* d2f = pend_d2phi_.data() + (w * n_max_ + x) * dim;
+                if (loc.row) {
+                    entry(cell, xp, y, pc, ps, cq, sq, *f, df, d2f);
+                    const SiteSums sums =
+                        site_sums(M, epsilon(), psv, psg, psl, sv, nullptr, nullptr);
+                    combine(*f, df, d2f, sums, &v[x], gm + x * dim, lm + x * dim, nullptr,
+                            nullptr);
+                    pend_b_[w * n_max_ + x] = sums.b;
+                } else {
+                    entry(cell, y, xp, cq, sq, pc, ps, *f, df, d2f);
+                    const SiteSums sums =
+                        site_sums(M, epsilon(), sv, nullptr, nullptr, psv, psg, psl);
+                    combine(*f, df, d2f, sums, &v[x], nullptr, nullptr, gm + x * dim,
+                            lm + x * dim);
+                    pend_b_[w * n_max_ + x] = sums.b;
+                }
+            } else if (x < base) {
                 const std::size_t q = partners.first + x;
                 for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
                 const double* cq = cos_.data() + (w * n_slots_ + slot_[q]) * n_k_;
@@ -498,6 +826,7 @@ void PairingDeterminant::shifted_pair_ratios_batch(const WalkerSet& batch, std::
         shift_xa_.resize(n_t * nw * n_max_);
     }
     if (shift_ratio_.size() < n_t * nw) shift_ratio_.resize(n_t * nw);
+    if (localized_ && shift_site_.size() < n_t * nw * m_max_) shift_site_.resize(n_t * nw * m_max_);
     const auto particle = [&](std::size_t t) { return t < n_a ? a_first + t : b_first + t - n_a; };
 
     // Each moved particle alone: its new line at r + s against the unmoved
@@ -532,10 +861,31 @@ void PairingDeterminant::shifted_pair_ratios_batch(const WalkerSet& batch, std::
             const double* A = a_[b].data() + mat(b, w);
             const double* D = d_[b].data() + mat(b, w);
             double* delta = shift_delta_.data() + (t * nw + w) * n_max_;
+            double* moved_site = nullptr;
+            if (localized_) {
+                moved_site = shift_site_.data() + (t * nw + w) * m_max_;
+                site_gaussians(cell, b, xp, loc.row ? alpha_e() : alpha_h(), moved_site, nullptr,
+                               nullptr, nullptr, nullptr, nullptr);
+            }
             double ratio = 0.0;
             for (std::size_t k = 0; k < n; ++k) {
                 double v;
-                if (k < base) {
+                if (localized_ && k < base) {
+                    // Φ = φ B at r + s against the unmoved partner k.
+                    const std::size_t q = partners.first + k;
+                    for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
+                    const double* cq = cos_.data() + (w * n_slots_ + slot_[q]) * n_k_;
+                    const double* sq = sin_.data() + (w * n_slots_ + slot_[q]) * n_k_;
+                    double f;
+                    if (loc.row)
+                        entry(cell, xp, y, pc, ps, cq, sq, f, gtmp, ltmp);
+                    else
+                        entry(cell, y, xp, cq, sq, pc, ps, f, gtmp, ltmp);
+                    const double* sv = site_values(b, w, loc.row ? s.n_rows + k : k);
+                    double bsum = 0.0;
+                    for (std::size_t I = 0; I < n_sites_[b]; ++I) bsum += moved_site[I] * sv[I];
+                    v = f * (epsilon() + bsum);
+                } else if (k < base) {
                     const std::size_t q = partners.first + k;
                     for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
                     const double* cq = cos_.data() + (w * n_slots_ + slot_[q]) * n_k_;
@@ -588,7 +938,30 @@ void PairingDeterminant::shifted_pair_ratios_batch(const WalkerSet& batch, std::
                     const double rr1 = shift_ratio_[tr * nw + w] - 1.0;   // x⁰ᵀA e_r
                     const double rc1 = shift_ratio_[tc * nw + w] - 1.0;   // e_cᵀA y⁰
                     const double acr = A[c * n + r];
-                    const double x0c = x0[c], y0r = y0[r];
+                    // κ: the corner's own change.  φ(r_r − r_c) is shift
+                    // invariant, so κ = φ_rc (B(r_r + s, r_c + s) − B_rc)
+                    // = φ_rc B″ − D_rc; 0 for the plain orbital.
+                    double kappa = 0.0;
+                    if (localized_) {
+                        const std::size_t qr = blocks_[b].rows.first + r;
+                        const std::size_t qc = blocks_[b].columns.first + c;
+                        double er[3] = {0.0, 0.0, 0.0}, hc[3] = {0.0, 0.0, 0.0}, gt[3], lt[3];
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            er[d] = pos[(qr * dim + d) * nw + w];
+                            hc[d] = pos[(qc * dim + d) * nw + w];
+                        }
+                        double f;
+                        entry(cell, er, hc, cos_.data() + (w * n_slots_ + slot_[qr]) * n_k_,
+                              sin_.data() + (w * n_slots_ + slot_[qr]) * n_k_,
+                              cos_.data() + (w * n_slots_ + slot_[qc]) * n_k_,
+                              sin_.data() + (w * n_slots_ + slot_[qc]) * n_k_, f, gt, lt);
+                        const double* sr = shift_site_.data() + (tr * nw + w) * m_max_;
+                        const double* sc = shift_site_.data() + (tc * nw + w) * m_max_;
+                        double bsum = 0.0;
+                        for (std::size_t I = 0; I < n_sites_[b]; ++I) bsum += sr[I] * sc[I];
+                        kappa = f * (epsilon() + bsum) - d_[b][mat(b, w) + r * n + c];
+                    }
+                    const double x0c = x0[c] - kappa, y0r = y0[r];
                     double xay = 0.0;
                     for (std::size_t k = 0; k < n; ++k) xay += xa[k] * y0[k];
                     const double alpha = rr1 - x0c * acr;
@@ -657,6 +1030,30 @@ void PairingDeterminant::apply_move_batch(WalkerSet& batch, std::size_t p,
                     L[(line * n + x) * dim + d] = lm[x * dim + d];
                 }
             }
+            if (localized_) localized_line_update(batch, b, w, true, line);
+        } else if (localized_) {
+            if (!rebuild) {
+                for (std::size_t j = 0; j < n; ++j) old[j] = A[line * n + j];
+                for (std::size_t i = 0; i < n; ++i) {
+                    double z = 0.0;
+                    for (std::size_t x = 0; x < n; ++x) z += A[i * n + x] * (v[x] - D[x * n + line]);
+                    work[i] = z / R;
+                }
+                for (std::size_t i = 0; i < n; ++i)
+                    for (std::size_t j = 0; j < n; ++j) A[i * n + j] -= work[i] * old[j];
+            }
+            // The column particle's own derivatives go to gc_/lc_; the rows'
+            // derivatives of the new column follow from the committed a_I.
+            double* Gc = gc_[b].data() + mat(b, w) * dim;
+            double* Lc = lc_[b].data() + mat(b, w) * dim;
+            for (std::size_t x = 0; x < n; ++x) {
+                D[x * n + line] = v[x];
+                for (std::size_t d = 0; d < dim; ++d) {
+                    Gc[(x * n + line) * dim + d] = gm[x * dim + d];
+                    Lc[(x * n + line) * dim + d] = lm[x * dim + d];
+                }
+            }
+            localized_line_update(batch, b, w, false, line);
         } else {
             // z = A (u − d^c);  A′ = A − z (e_cᵀ A) / R.
             if (!rebuild) {
@@ -725,10 +1122,59 @@ void PairingDeterminant::apply_move_batch(WalkerSet& batch, std::size_t p,
     }
 }
 
+void PairingDeterminant::localized_line_update(const WalkerSet& batch, std::size_t b,
+                                               std::size_t w, bool row, std::size_t line) {
+    // After an accepted move of row particle `line` (or column particle
+    // `line`), the partners' derivatives of the changed entries:
+    //   row move:    ∂_h Φ = −∂φ B + φ Σ a′_I ∂b_I(h),  ∂²_h Φ = ∂²φ B − 2∂φ B_h + φ B_hh,
+    //   column move: ∂_e Φ = ∂φ B + φ Σ ∂a_I(e) b′_I,   ∂²_e Φ = ∂²φ B + 2∂φ B_e + φ B_ee,
+    // with φ, ∂φ, ∂²φ and B of the proposal and the partner's Gaussians
+    // differentiated from their committed values.  Then the moved particle's
+    // Gaussians are committed.  O(n·M·dim), on acceptance only.  Only the
+    // partner entries: an unpaired entry χ_o of the moved particle has no
+    // particle on the other side (its own derivatives came with the line).
+    const Shape& s = shape_[b];
+    const Block& blk = blocks_[b];
+    const std::size_t n = s.n, nw = nw_, dim = dim_;
+    const std::size_t n_partners = row ? s.n_columns : s.n_rows;
+    const SimulationCell& cell = batch.cell();
+    const std::span<const double> pos = batch.positions();
+    const double* moved_v = pend_site_v_.data() + w * m_max_;
+    double* G = (row ? gc_[b] : g_[b]).data() + mat(b, w) * dim;
+    double* L = (row ? lc_[b] : l_[b]).data() + mat(b, w) * dim;
+    double y[3] = {0.0, 0.0, 0.0}, grad[3], lap[3];
+    for (std::size_t x = 0; x < n_partners; ++x) {
+        const std::size_t q = (row ? blk.columns.first : blk.rows.first) + x;
+        for (std::size_t d = 0; d < dim; ++d) y[d] = pos[(q * dim + d) * nw + w];
+        weighted_site_derivatives(cell, b, y, row ? alpha_h() : alpha_e(),
+                                  site_values(b, w, row ? s.n_rows + x : x), moved_v, grad, lap);
+        SiteSums sums;
+        sums.b = pend_b_[w * n_max_ + x];
+        for (std::size_t d = 0; d < dim; ++d) {
+            (row ? sums.bh : sums.be)[d] = grad[d];
+            (row ? sums.bhh : sums.bee)[d] = lap[d];
+        }
+        const std::size_t e = (row ? line * n + x : x * n + line) * dim;
+        const double* df = pend_dphi_.data() + (w * n_max_ + x) * dim;
+        const double* d2f = pend_d2phi_.data() + (w * n_max_ + x) * dim;
+        const double f = pend_phi_[w * n_max_ + x];
+        if (row)
+            combine(f, df, d2f, sums, nullptr, nullptr, nullptr, G + e, L + e);
+        else
+            combine(f, df, d2f, sums, nullptr, G + e, L + e, nullptr, nullptr);
+    }
+    std::copy_n(moved_v, n_sites_[b], site_values(b, w, row ? line : s.n_rows + line));
+}
+
 std::size_t PairingDeterminant::walker_state_bytes() const noexcept {
     std::size_t per_walker = WavefunctionComponent::walker_state_bytes() / sizeof(double);
     for (const Shape& s : shape_) per_walker += s.n * s.n * (2 + 2 * dim_) + 2;
     per_walker += 2 * n_slots_ * n_k_;
+    // n = max(N_rows, N_columns): the unpaired lines are part of every matrix.
+    if (localized_)
+        for (std::size_t b = 0; b < shape_.size(); ++b)
+            per_walker += shape_[b].n * shape_[b].n * 2 * dim_ +
+                          (shape_[b].n_rows + shape_[b].n_columns) * n_sites_[b];
     return per_walker * sizeof(double);
 }
 
@@ -759,12 +1205,34 @@ void PairingDeterminant::compute_parameter_derivatives(const WalkerSet& batch,
 
     std::vector<double> star_cos(S);
     double x[3] = {0.0, 0.0, 0.0};
+    // Localized: Φ = φ B, so ∂Φ/∂θ_φ = (∂φ/∂θ_φ) B, ∂Φ/∂ε = φ,
+    // ∂Φ/∂α_e = φ Σ c_I(e) b_I(h), ∂Φ/∂α_h = φ Σ a_I(e) c_I(h),
+    // c_I = ∂(Gaussian)/∂α.  Per walker, each particle's Gaussians and c_I:
+    // [n_line][2][M] (value, then c).
+    const std::size_t i_ae = n_orbital_params_, i_ah = i_ae + 1, i_eps = i_ae + 2;
+    std::vector<double> gauss;
+    if (localized_) {
+        std::size_t need = 0;
+        for (std::size_t b = 0; b < blocks_.size(); ++b)
+            need = std::max(need, (shape_[b].n_rows + shape_[b].n_columns) * 2 * n_sites_[b]);
+        gauss.resize(need);
+    }
     for (std::size_t b = 0; b < blocks_.size(); ++b) {
         const Block& blk = blocks_[b];
         const Shape& s = shape_[b];
         const std::size_t n = s.n;
+        const std::size_t M = localized_ ? n_sites_[b] : 0;
         for (std::size_t w = 0; w < nw; ++w) {
             const double* A = a_[b].data() + mat(b, w);
+            if (localized_)
+                for (std::size_t j = 0; j < s.n_rows + s.n_columns; ++j) {
+                    const bool row = j < s.n_rows;
+                    const std::size_t q = row ? blk.rows.first + j : blk.columns.first + (j - s.n_rows);
+                    for (std::size_t d = 0; d < dim; ++d) x[d] = pos[(q * dim + d) * nw + w];
+                    double* v = gauss.data() + j * 2 * M;
+                    site_gaussians(cell, b, x, row ? alpha_e() : alpha_h(), v, nullptr, nullptr,
+                                   v + M, nullptr, nullptr);
+                }
             for (std::size_t a = 0; a < s.n_rows; ++a)
                 for (std::size_t c = 0; c < s.n_columns; ++c) {
                     const std::size_t qa = blk.rows.first + a, qc = blk.columns.first + c;
@@ -773,13 +1241,35 @@ void PairingDeterminant::compute_parameter_derivatives(const WalkerSet& batch,
                     const double* sa = sin_.data() + (w * n_slots_ + slot_[qa]) * n_k_;
                     const double* cc = cos_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
                     const double* sc = sin_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
+                    double bfac = 1.0;   // B of the entry (1 for the plain orbital)
+                    if (localized_) {
+                        const double* ga = gauss.data() + a * 2 * M;
+                        const double* gc = gauss.data() + (s.n_rows + c) * 2 * M;
+                        double ab = 0.0, cb = 0.0, ac = 0.0;
+                        for (std::size_t I = 0; I < M; ++I) {
+                            ab += ga[I] * gc[I];
+                            cb += ga[M + I] * gc[I];
+                            ac += ga[I] * gc[M + I];
+                        }
+                        bfac = epsilon() + ab;
+                        double ea[3] = {0.0, 0.0, 0.0}, eh[3] = {0.0, 0.0, 0.0}, gt[3], lt[3];
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            ea[d] = pos[(qa * dim + d) * nw + w];
+                            eh[d] = pos[(qc * dim + d) * nw + w];
+                        }
+                        double f;
+                        entry(cell, ea, eh, ca, sa, cc, sc, f, gt, lt);
+                        if (col[i_ae] != npos) derivs[col[i_ae] * nw + w] += inv * f * cb;
+                        if (col[i_ah] != npos) derivs[col[i_ah] * nw + w] += inv * f * ac;
+                        if (col[i_eps] != npos) derivs[col[i_eps] * nw + w] += inv * f;
+                    }
                     // ∂φ/∂p_s = Σ_{k ∈ star s} cos(k·Δ).
                     std::fill(star_cos.begin(), star_cos.end(), 0.0);
                     for (std::size_t i = 0; i < n_k_; ++i)
                         star_cos[orbital_.star(i)] +=
                             orbital_.multiplicity(i) * (ca[i] * cc[i] + sa[i] * sc[i]);
                     for (std::size_t st = 0; st < S; ++st)
-                        if (col[st] != npos) derivs[col[st] * nw + w] += inv * star_cos[st];
+                        if (col[st] != npos) derivs[col[st] * nw + w] += inv * star_cos[st] * bfac;
                     if (!orbital_.has_polynomial()) continue;
                     for (std::size_t d = 0; d < dim; ++d)
                         x[d] = pos[(qa * dim + d) * nw + w] - pos[(qc * dim + d) * nw + w];
@@ -791,7 +1281,7 @@ void PairingDeterminant::compute_parameter_derivatives(const WalkerSet& batch,
                         if (col[S + j] == npos) continue;
                         double h, dh, d2h;
                         orbital_.radial_param(j, r, h, dh, d2h);
-                        derivs[col[S + j] * nw + w] += inv * h;
+                        derivs[col[S + j] * nw + w] += inv * h * bfac;
                     }
                 }
         }
@@ -805,6 +1295,10 @@ bool PairingDeterminant::compute_parameter_gradient_derivatives(const WalkerSet&
     std::fill(dlap.begin(), dlap.end(), 0.0);
     const std::size_t n_opt = num_optimizable_params();
     if (n_opt == 0) return true;
+    if (localized_) {
+        localized_parameter_gradient_derivatives(batch, dgrad, dlap);
+        return true;
+    }
     const std::size_t nw = batch.num_walkers(), np = batch.n_particles(), dim = batch.dim();
     const std::span<const double> pos = batch.positions();
     const SimulationCell& cell = batch.cell();
@@ -921,6 +1415,178 @@ bool PairingDeterminant::compute_parameter_gradient_derivatives(const WalkerSet&
         }
     }
     return true;
+}
+
+void PairingDeterminant::localized_parameter_gradient_derivatives(const WalkerSet& batch,
+                                                                  std::span<double> dgrad,
+                                                                  std::span<double> dlap) const {
+    // ∂_θ of ∇ and ∇² of log|ψ| for Φ = φ B.  Per entry the θ-derivative of
+    // (Φ, ∂_e Φ, ∂²_e Φ, ∂_h Φ, ∂²_h Φ) is the product rule of `combine` with
+    //   θ_φ: (f, ∂f, ∂²f) → (∂φ/∂θ, ∂∂φ/∂θ, ∂∂²φ/∂θ), B unchanged;
+    //   ε:   B → 1 (its derivatives 0);
+    //   α_e: B → Σ c_I(e) b_I(h), with ∂_e, ∂²_e acting on c_I;
+    //   α_h: B → Σ a_I(e) c_I(h), with ∂_h, ∂²_h acting on c_I;
+    // then ∂A = −A (∂D) A as in the plain determinant, with the columns'
+    // derivatives from gc_/lc_.
+    const std::size_t n_opt = num_optimizable_params();
+    const std::size_t nw = batch.num_walkers(), np = batch.n_particles(), dim = batch.dim();
+    const std::span<const double> pos = batch.positions();
+    const SimulationCell& cell = batch.cell();
+    const std::size_t S = orbital_.n_stars();
+    const std::size_t stride = np * dim * nw;
+    const std::size_t i_ae = n_orbital_params_, i_ah = i_ae + 1, i_eps = i_ae + 2;
+
+    std::vector<std::size_t> opt;   // parameter index of each optimizable column
+    for (std::size_t k = 0; k < params_.size(); ++k)
+        if (!params_[k].is_fixed) opt.push_back(k);
+
+    double del[3] = {0.0, 0.0, 0.0}, x[3] = {0.0, 0.0, 0.0}, y[3] = {0.0, 0.0, 0.0};
+    for (std::size_t b = 0; b < blocks_.size(); ++b) {
+        const Block& blk = blocks_[b];
+        const Shape& s = shape_[b];
+        const std::size_t n = s.n, M = n_sites_[b], n_line = s.n_rows + s.n_columns;
+        // Per particle: v, g, l, c, ∂c, ∂²c of its Gaussians, [(2 + 4 dim) M].
+        const std::size_t gstride = (2 + 4 * dim) * M;
+        std::vector<double> gauss(n_line * gstride);
+        auto gv = [&](std::size_t j) { return gauss.data() + j * gstride; };
+        auto gg = [&](std::size_t j) { return gv(j) + M; };
+        auto gl = [&](std::size_t j) { return gv(j) + M + dim * M; };
+        auto cv = [&](std::size_t j) { return gv(j) + M + 2 * dim * M; };
+        auto cg = [&](std::size_t j) { return gv(j) + 2 * M + 2 * dim * M; };
+        auto cl = [&](std::size_t j) { return gv(j) + 2 * M + 3 * dim * M; };
+        std::vector<double> dD(n_opt * n * n), dG(n_opt * n * n * dim), dL(n_opt * n * n * dim),
+            dGc(n_opt * n * n * dim), dLc(n_opt * n * n * dim);
+        RowMatrix Am(n, n), dDm(n, n), dAm(n, n);
+        for (std::size_t w = 0; w < nw; ++w) {
+            for (std::size_t j = 0; j < n_line; ++j) {
+                const bool row = j < s.n_rows;
+                const std::size_t q = row ? blk.rows.first + j : blk.columns.first + (j - s.n_rows);
+                for (std::size_t d = 0; d < dim; ++d) x[d] = pos[(q * dim + d) * nw + w];
+                site_gaussians(cell, b, x, row ? alpha_e() : alpha_h(), gv(j), gg(j), gl(j), cv(j),
+                               cg(j), cl(j));
+            }
+            for (std::size_t a = 0; a < s.n_rows; ++a)
+                for (std::size_t c = 0; c < s.n_columns; ++c) {
+                    const std::size_t qa = blk.rows.first + a, qc = blk.columns.first + c;
+                    const std::size_t jc = s.n_rows + c;
+                    const double* ca = cos_.data() + (w * n_slots_ + slot_[qa]) * n_k_;
+                    const double* sa = sin_.data() + (w * n_slots_ + slot_[qa]) * n_k_;
+                    const double* cc = cos_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
+                    const double* sc = sin_.data() + (w * n_slots_ + slot_[qc]) * n_k_;
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        x[d] = pos[(qa * dim + d) * nw + w];
+                        y[d] = pos[(qc * dim + d) * nw + w];
+                    }
+                    double f, df[3], d2f[3];
+                    entry(cell, x, y, ca, sa, cc, sc, f, df, d2f);
+                    const SiteSums full =
+                        site_sums(M, epsilon(), gv(a), gg(a), gl(a), gv(jc), gg(jc), gl(jc));
+                    double r = 0.0;
+                    if (orbital_.has_polynomial()) {
+                        for (std::size_t d = 0; d < dim; ++d) del[d] = x[d] - y[d];
+                        if (cell.is_periodic()) cell.min_image(del);
+                        double r2 = 0.0;
+                        for (std::size_t d = 0; d < dim; ++d) r2 += del[d] * del[d];
+                        r = std::sqrt(r2);
+                    }
+                    for (std::size_t k = 0; k < n_opt; ++k) {
+                        const std::size_t pk = opt[k];
+                        const std::size_t e = (k * n + a) * n + c;
+                        double* out_v = &dD[e];
+                        double* out_ge = &dG[e * dim];
+                        double* out_le = &dL[e * dim];
+                        double* out_gh = &dGc[e * dim];
+                        double* out_lh = &dLc[e * dim];
+                        if (pk == i_eps) {
+                            SiteSums unit;
+                            unit.b = 1.0;
+                            combine(f, df, d2f, unit, out_v, out_ge, out_le, out_gh, out_lh);
+                        } else if (pk == i_ae) {
+                            const SiteSums sa_ =
+                                site_sums(M, 0.0, cv(a), cg(a), cl(a), gv(jc), gg(jc), gl(jc));
+                            combine(f, df, d2f, sa_, out_v, out_ge, out_le, out_gh, out_lh);
+                        } else if (pk == i_ah) {
+                            const SiteSums sh_ =
+                                site_sums(M, 0.0, gv(a), gg(a), gl(a), cv(jc), cg(jc), cl(jc));
+                            combine(f, df, d2f, sh_, out_v, out_ge, out_le, out_gh, out_lh);
+                        } else {
+                            // ∂φ/∂θ and its Δ-derivatives, as in the plain determinant.
+                            double h = 0.0, hg[3] = {0.0, 0.0, 0.0}, hl[3] = {0.0, 0.0, 0.0};
+                            if (pk < S) {
+                                for (std::size_t i = 0; i < n_k_; ++i) {
+                                    if (orbital_.star(i) != pk) continue;
+                                    const double m = orbital_.multiplicity(i);
+                                    const double ck = ca[i] * cc[i] + sa[i] * sc[i];
+                                    const double sk = sa[i] * cc[i] - ca[i] * sc[i];
+                                    const double* kv = orbital_.k(i);
+                                    h += m * ck;
+                                    for (std::size_t d = 0; d < dim; ++d) {
+                                        hg[d] -= m * kv[d] * sk;
+                                        hl[d] -= m * kv[d] * kv[d] * ck;
+                                    }
+                                }
+                            } else {
+                                double dh, d2h;
+                                orbital_.radial_param(pk - S, r, h, dh, d2h);
+                                if (r < 1e-12) {
+                                    for (std::size_t d = 0; d < dim; ++d) hl[d] = d2h;
+                                } else {
+                                    for (std::size_t d = 0; d < dim; ++d) {
+                                        const double u = del[d] / r;
+                                        hg[d] = dh * u;
+                                        hl[d] = d2h * u * u + dh / r * (1.0 - u * u);
+                                    }
+                                }
+                            }
+                            combine(h, hg, hl, full, out_v, out_ge, out_le, out_gh, out_lh);
+                        }
+                    }
+                }
+
+            const double* A = a_[b].data() + mat(b, w);
+            const double* G = g_[b].data() + mat(b, w) * dim;
+            const double* L = l_[b].data() + mat(b, w) * dim;
+            const double* Gc = gc_[b].data() + mat(b, w) * dim;
+            const double* Lc = lc_[b].data() + mat(b, w) * dim;
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < n; ++j) Am(i, j) = A[i * n + j];
+            for (std::size_t k = 0; k < n_opt; ++k) {
+                for (std::size_t i = 0; i < n; ++i)
+                    for (std::size_t j = 0; j < n; ++j) dDm(i, j) = dD[(k * n + i) * n + j];
+                dAm.noalias() = -Am * dDm * Am;   // ∂A = −A (∂D) A
+                double* og = dgrad.data() + k * stride;
+                double* ol = dlap.data() + k * stride;
+                // L = Lraw − G², so ∂L = ∂Lraw − 2 G ∂G.
+                auto store = [&](std::size_t particle, std::size_t d, double dg_, double dl_) {
+                    const std::size_t idx = (particle * dim + d) * nw + w;
+                    og[idx] = dg_;
+                    ol[idx] = dl_ - 2.0 * grad_c_[idx] * dg_;
+                };
+                for (std::size_t a = 0; a < s.n_rows; ++a)
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        double dg_ = 0.0, dl_ = 0.0;
+                        for (std::size_t c = 0; c < n; ++c) {
+                            const std::size_t e = (a * n + c) * dim + d;
+                            const std::size_t ek = ((k * n + a) * n + c) * dim + d;
+                            dg_ += dAm(c, a) * G[e] + Am(c, a) * dG[ek];
+                            dl_ += dAm(c, a) * L[e] + Am(c, a) * dL[ek];
+                        }
+                        store(blk.rows.first + a, d, dg_, dl_);
+                    }
+                for (std::size_t c = 0; c < s.n_columns; ++c)
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        double dg_ = 0.0, dl_ = 0.0;
+                        for (std::size_t a = 0; a < n; ++a) {
+                            const std::size_t e = (a * n + c) * dim + d;
+                            const std::size_t ek = ((k * n + a) * n + c) * dim + d;
+                            dg_ += dAm(c, a) * Gc[e] + Am(c, a) * dGc[ek];
+                            dl_ += dAm(c, a) * Lc[e] + Am(c, a) * dLc[ek];
+                        }
+                        store(blk.columns.first + c, d, dg_, dl_);
+                    }
+            }
+        }
+    }
 }
 
 }  // namespace alea
