@@ -76,6 +76,15 @@ struct HamiltonianContext {
 [[nodiscard]] std::unique_ptr<HamiltonianComponent> build_component(
     const io::HfdSpec& spec, const HamiltonianContext& ctx);
 
+// Pairs of neutral composite particles (interlayer excitons as point bosons):
+// rigid charges at fixed heights, or point dipoles along z.  One term per spec,
+// covering every pair of its groups, in any 2-D cell (the r^{-3} tail converges
+// absolutely), like inverse_power.
+[[nodiscard]] std::unique_ptr<HamiltonianComponent> build_component(
+    const io::RigidChargesSpec& spec, const HamiltonianContext& ctx);
+[[nodiscard]] std::unique_ptr<HamiltonianComponent> build_component(
+    const io::PointDipolesSpec& spec, const HamiltonianContext& ctx);
+
 // A family's Ewald kernel for the group pair (a, b).  Under PBC every pair of
 // groups interacts, listed in a spec or not, so each family decides what an
 // unlisted pair gets.  `specs` is non-empty.

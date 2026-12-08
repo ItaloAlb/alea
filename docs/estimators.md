@@ -655,6 +655,7 @@ tests potential names.
 | `screened_coulomb` (open FSC fit) | yes | yes | controlled fit finite in value and slope on a 1025-point scan of its band |
 | `ewald` (Coulomb, RK, screened kernels) | — | yes, 2D | real-space cutoff value matches the long-range endpoint; finite weights and charges; same cell as built |
 | `hfd` | no | yes (minimum-image pairs; the continuum tail is a constant) | groups within the cell's particles; V is continuous on the torus, bounded, a cone at r = 0 |
+| `rigid_charges`, `point_dipoles` | no | yes, 2D (minimum-image pairs; the continuum tail is a constant) | groups within the cell's particles; V is continuous on the torus, and a core (same-height charges, or dipoles in one plane) is repulsive, so the weight vanishes where V diverges |
 | pair-product action | no | no | experimental; thermodynamic only |
 | Takahashi–Imada potential | no | no | a virial of $\tau^3 W$ needs the Hessian of $V$; thermodynamic only |
 | fixed-node restriction (`nodes`) | no | no | the nodal surface carries a singular force the virials do not include; thermodynamic only |

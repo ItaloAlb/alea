@@ -20,14 +20,15 @@ const ParticleGroup& find_group(std::span<const ParticleGroup> groups,
     throw std::runtime_error("unknown particle group: " + name);
 }
 
+double group_height(const io::Config& cfg, const std::string& group) {
+    for (const io::ParticleSpec& p : cfg.particles)
+        if (p.group == group) return p.z;
+    return 0.0;
+}
+
 double layer_separation(const io::Config& cfg, const std::string& group_a,
                         const std::string& group_b) {
-    auto group_z = [&](const std::string& name) {
-        for (const io::ParticleSpec& p : cfg.particles)
-            if (p.group == name) return p.z;
-        return 0.0;
-    };
-    return std::abs(group_z(group_a) - group_z(group_b));
+    return std::abs(group_height(cfg, group_a) - group_height(cfg, group_b));
 }
 
 std::vector<Parameter> make_parameters(const std::vector<double>& values,

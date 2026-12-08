@@ -784,6 +784,60 @@ Config parse_config(const std::string& yaml_text) {
                 hs.C10     = term["C10"].as<double>();
                 hs.D       = term["D"].as<double>();
                 c.hfds.push_back(std::move(hs));
+            } else if (type == "rigid_charges" || type == "point_dipoles") {
+                term_keys({"type", "epsilon", "groups"});
+                // No defaults: a forgotten epsilon must not quietly become 1.
+                for (const char* key : {"epsilon", "groups"})
+                    if (!term[key])
+                        throw std::runtime_error("hamiltonian term '" + type + "' needs `" +
+                                                 key + "`");
+                const YAML::Node gn = term["groups"];
+                if (!gn.IsMap() || gn.size() == 0)
+                    throw std::runtime_error("hamiltonian term '" + type + "': `groups` maps "
+                                             "each group name to its " +
+                                             (type == "rigid_charges"
+                                                  ? std::string("constituents [[charge, height], ...]")
+                                                  : std::string("dipole p")));
+                const double epsilon = term["epsilon"].as<double>();
+                std::vector<std::string> names;
+                for (const auto& entry : gn) {
+                    const std::string name = entry.first.as<std::string>();
+                    if (std::find(names.begin(), names.end(), name) != names.end())
+                        throw std::runtime_error("hamiltonian term '" + type + "': group '" +
+                                                 name + "' is listed twice");
+                    names.push_back(name);
+                }
+                if (type == "rigid_charges") {
+                    RigidChargesSpec rs;
+                    rs.epsilon = epsilon;
+                    for (const auto& entry : gn) {
+                        const std::string name = entry.first.as<std::string>();
+                        const YAML::Node list = entry.second;
+                        if (!list.IsSequence() || list.size() == 0)
+                            throw std::runtime_error("rigid_charges: group '" + name + "' needs "
+                                                     "a list of constituents [[charge, height], ...]");
+                        std::vector<RigidChargesSpec::Constituent> constituents;
+                        for (const YAML::Node& q : list) {
+                            if (!q.IsSequence() || q.size() != 2)
+                                throw std::runtime_error("rigid_charges: group '" + name + "': each "
+                                                         "constituent is [charge, height]");
+                            constituents.push_back({q[0].as<double>(), q[1].as<double>()});
+                        }
+                        rs.groups.emplace_back(name, std::move(constituents));
+                    }
+                    c.rigid_charges.push_back(std::move(rs));
+                } else {
+                    PointDipolesSpec ps;
+                    ps.epsilon = epsilon;
+                    for (const auto& entry : gn) {
+                        const std::string name = entry.first.as<std::string>();
+                        if (!entry.second.IsScalar())
+                            throw std::runtime_error("point_dipoles: group '" + name + "' takes "
+                                                     "one number, its dipole p along z");
+                        ps.groups.emplace_back(name, entry.second.as<double>());
+                    }
+                    c.point_dipoles.push_back(std::move(ps));
+                }
             } else if (type == "screened_coulomb") {
                 term_keys({"type", "pair", "epsilons", "interfaces", "source_layer",
                            "target_layer", "z_offset", "fit_tol"});

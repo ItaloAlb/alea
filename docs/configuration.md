@@ -437,10 +437,11 @@ must then all be of one family (all `coulomb`, all `rytova_keldysh`, or all
 `screened_coulomb`), and Coulomb terms must share one `epsilon`. Every pair of
 groups interacts under PBC, listed or not.
 
-`inverse_power` and `hfd` are the exception: their sums over periodic images
-converge absolutely (an exponent $p$ greater than the dimension; $r^{-6}$ for
-`hfd`), so they are never part of the Ewald term and only the listed pair
-interacts. Under PBC each pair is taken at its minimum image, and the images
+`inverse_power`, `hfd`, `rigid_charges` and `point_dipoles` are the exception:
+their sums over periodic images converge absolutely (an exponent $p$ greater
+than the dimension; $r^{-6}$ for `hfd`; $r^{-3}$ for the neutral composites of
+the last two), so they are never part of the Ewald term and only the listed
+pairs interact. Under PBC each pair is taken at its minimum image, and the images
 outside the Wigner–Seitz cell are replaced by a uniform continuum,
 $E_\text{tail} = \tfrac12 N_a n_a \int_{\text{outside WS}} v(r)\,d^dr$
 (or $N_a n_b\int\ldots$ for two groups), which is included in the local energy and
@@ -457,6 +458,8 @@ cell are summed explicitly instead, so the total energy agrees.
 | `screened_coulomb` | `pair`, `epsilons`, `interfaces`, `source_layer` (1), `target_layer` (0), `z_offset`, `fit_tol` (0.1) | Dielectric multilayer: `epsilons` lists ε per layer from bottom to top (N values); `interfaces` lists the N−1 interface positions in Bohr; `source_layer`/`target_layer` are 1-based (0 = same as source); `z_offset` overrides the out-of-plane offset derived from the particles' `z`; `fit_tol` is the fit accuracy in % |
 | `inverse_power` | `pair`, `strength`, `exponent` (all required) | $C/r^p$ with $C$ = `strength`, $p$ = `exponent`; $p = 3$ is dipoles polarized perpendicular to the plane. Refuses $C<0$ with $p\ge 2$ (no ground state), $p \le d$ under PBC, and groups in different planes |
 | `hfd` | `pair`, `epsilon`, `r_m`, `A`, `alpha`, `beta`, `C6`, `C8`, `C10`, `D` (all required) | The HFD-B pair potential of Aziz, $V = \varepsilon V^*(r/r_m)$, $V^*(x) = A e^{-\alpha x + \beta x^2} - F(x)\,(C_6/x^6 + C_8/x^8 + C_{10}/x^{10})$, $F(x) = e^{-(D/x - 1)^2}$ for $x < D$ and 1 beyond. `epsilon` is an energy and `r_m` a length in the run's units; see below. Refuses a repulsion that does not decay ($\beta > 0$, or $\beta = 0$ with $\alpha \le 0$) and groups in different planes. In PIMC it supplies forces for the Takahashi–Imada action and, with the primitive action in a periodic cell, for `energy: periodic_virial` |
+| `rigid_charges` | `epsilon`, `groups` (both required) | Neutral composite particles in a 2D cell (interlayer excitons as point bosons), each a rigid set of point charges at fixed heights: `groups` maps each group to its constituents `[[charge, height], ...]`, a height being relative to the group's own `z`. $V_{AB}(r) = \sum_{i\in A}\sum_{j\in B} q_i q_j/(\varepsilon\sqrt{r^2 + (z_i - z_j)^2})$ for every pair of the listed groups, a group with itself included. Every group must be neutral, so $V_{AB} \to p_A p_B/(\varepsilon r^3)$ with $p = \sum q z$. Charges of $A$ and $B$ at one height give a $1/r$ core, reported to the Jastrow cusp; a net attractive core is refused (the pair falls to the centre). Under PBC: minimum image plus the continuum tail, in closed form. In PIMC it supplies forces for the Takahashi–Imada action and, with the primitive action in a periodic cell, for `energy: periodic_virial` |
+| `point_dipoles` | `epsilon`, `groups` (both required) | Point dipoles along $z$ in a 2D cell: `groups` maps each group to its signed dipole $p$, placed at the group's `z`. $V_{AB}(r) = (p_A p_B/\varepsilon)(r^2 - 2\Delta z^2)/(r^2 + \Delta z^2)^{5/2}$, $\Delta z = z_A - z_B$, for every pair of the listed groups, a group with itself included; at $\Delta z = 0$ it equals `inverse_power` with $p = 3$, $C = p_A p_B/\varepsilon$. Refuses antiparallel dipoles in one plane (an attractive $1/r^3$ core). PBC and PIMC as for `rigid_charges` |
 | `harmonic_trap` | `omega` (required), `groups` (all), `center` (origin) | $\tfrac12 m\omega^2\vert r - c\vert^2$ on the listed groups |
 | `moire` (or `moiré`) | `group` (list of groups), `V0`, `Vtilde`, `phi`, `a_M` (1.0), `theta0` (0) | $V_0 + 2\tilde V\sum_{i=1}^3\cos(g_i\cdot r + \phi)$, triangular superlattice of period $a_M$ |
 | `magnetic_field` | `B` (required) | Uniform field along $z$ (symmetric gauge about the origin; 2D open cells). At most one. Not supported by PIMC |
