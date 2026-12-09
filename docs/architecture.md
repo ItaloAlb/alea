@@ -281,7 +281,13 @@ replica as configurations, with the permutation sign as weight for fermions.
 
 Every stream of every stage is seeded with
 `numerics::stream_seed(stage seed, stream kind, index)`, a splitmix64 hash, so
-neighbouring seeds, threads and stages never share random numbers. VMC, DMC and
+neighbouring seeds, threads and stages never share random numbers. The stage
+seed is itself hashed from the project seed (`qmc/stage_seed.h`): sampling
+stage o, counted among the VMC, DMC and PIMC stages in the order of the
+config, gets `stream_seed(seed, kSamplingStageStream, o)`, and optimizer stage
+i gets `stream_seed(seed, kOptimizerStageStream, i)`. Runs with project seeds
+s and s + 1 are therefore independent, and dropping the optimizers from a
+snapshot leaves its sampling streams unchanged. VMC, DMC and
 the optimizer draw from xoshiro256++ with ziggurat Gaussians
 (`numerics::XoshiroRandom`); PIMC draws from `std::mt19937_64`
 (`numerics::Random`), one stream per replica.
