@@ -27,6 +27,7 @@
 #include "pimc/move.h"
 #include "pimc/path_set.h"
 #include "pimc/pimc.h"
+#include "qmc/stage_seed.h"
 #include "pimc/winding.h"
 #include "population/particle_group.h"
 
@@ -943,15 +944,16 @@ TEST_CASE("Pimc reports the reblocked error alongside the naive one",
 
 TEST_CASE("PIMC random streams of all stages, replicas and purposes are distinct",
           "[pimc][seed]") {
-    // App gives sampling stage o the seed base + o + 1.  The former
-    // base + o + 1 + s replica seeds made replica s+1 of stage o and replica
-    // s of stage o+1 share one stream, and collided with VMC's base + thread.
+    // App gives sampling stage o the hashed seed sampling_stage_seed(base, o)
+    // (stage_seed.h).  The former base + o + 1 + s replica seeds made replica
+    // s+1 of stage o and replica s of stage o+1 share one stream, and collided
+    // with VMC's base + thread.
     for (const std::uint64_t base :
          {std::uint64_t{0}, std::uint64_t{42}, ~std::uint64_t{0}}) {
         std::vector<std::uint64_t> seeds;
         for (std::uint64_t t = 0; t < 64; ++t) seeds.push_back(base + t);  // VMC
         for (std::uint64_t stage = 0; stage < 8; ++stage) {
-            const std::uint64_t stage_seed = base + stage + 1;
+            const std::uint64_t stage_seed = alea::sampling_stage_seed(base, stage);
             seeds.push_back(alea::numerics::stream_seed(stage_seed, alea::kPimcEnsembleInitStream, 0));
             for (std::uint64_t s = 0; s < 64; ++s) {
                 seeds.push_back(alea::numerics::stream_seed(stage_seed, alea::kPimcReplicaStream, s));

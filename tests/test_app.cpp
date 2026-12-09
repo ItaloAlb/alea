@@ -26,6 +26,7 @@
 #include "io/parser.h"
 #include "population/walker_set.h"
 #include "qmc/app.h"
+#include "qmc/stage_seed.h"
 #include "numerics/gaskell.h"
 #include "numerics/random.h"
 #include "wavefunction/drummond_jastrow.h"
@@ -1986,17 +1987,59 @@ hamiltonian: {terms: []}
 )";
 }
 
-TEST_CASE("legacy no-PIMC initialization and sampler seeds are unchanged", "[app][integration_fix]") {
+TEST_CASE("optimizer and sampling stages start from their hashed stage seeds", "[app][seed]") {
     auto cfg = alea::io::parse_config(integration_system + "qmc:\n  - {method: optimizer, samples: 2, threads: 1}\n" + integration_vmc + integration_dmc);
     auto pack = App(cfg).build_drivers();
     REQUIRE(pack.drivers.size() == 3);
-    for (std::size_t i = 1; i < 3; ++i) {
-        alea::numerics::Random expected(cfg.seed + i + 1);
+    // ensembles: [optimizer 0, sampling stage 0 (VMC), sampling stage 1 (DMC)]
+    const std::uint64_t stage_seeds[3] = {alea::optimizer_stage_seed(cfg.seed, 0),
+                                          alea::sampling_stage_seed(cfg.seed, 0),
+                                          alea::sampling_stage_seed(cfg.seed, 1)};
+    for (std::size_t i = 0; i < 3; ++i) {
+        alea::numerics::Random expected(stage_seeds[i]);
         for (const auto& walker : pack.ensembles[i]->walkers())
             CHECK(walker.positions()[0] == expected.uniform(-2.0, 2.0));
     }
-    CHECK(alea::build_vmc_config(cfg.qmc[0], cfg.seed).seed == cfg.seed);
-    CHECK(alea::build_dmc_config(cfg.qmc[1], cfg.seed).seed == cfg.seed);
+    CHECK(alea::build_vmc_config(cfg.qmc[0], stage_seeds[1]).seed == stage_seeds[1]);
+    CHECK(alea::build_dmc_config(cfg.qmc[1], stage_seeds[2]).seed == stage_seeds[2]);
+}
+
+TEST_CASE("runs with neighbouring project seeds share no stage seed", "[app][seed]") {
+    // The former rule, project seed + stage + 1, gave stage o + 1 of seed s the
+    // seed of stage o of seed s + 1.
+    for (const std::uint64_t base : {std::uint64_t{0}, std::uint64_t{713}, ~std::uint64_t{0} - 8}) {
+        std::vector<std::uint64_t> seeds;
+        for (std::uint64_t k = 0; k < 8; ++k)
+            for (std::uint64_t o = 0; o < 8; ++o) {
+                seeds.push_back(alea::sampling_stage_seed(base + k, o));
+                seeds.push_back(alea::optimizer_stage_seed(base + k, o));
+            }
+        const auto count = seeds.size();
+        std::sort(seeds.begin(), seeds.end());
+        CHECK(std::unique(seeds.begin(), seeds.end()) - seeds.begin() ==
+              static_cast<std::ptrdiff_t>(count));
+    }
+}
+
+TEST_CASE("the second stage of seed s does not replay the first stage of seed s + 1", "[app][seed]") {
+    // The symptom of the former rule: identical walkers (and hence identical
+    // V, acceptance and estimators) in two runs meant to be independent.
+    std::string system_next_seed = integration_system;
+    system_next_seed.replace(system_next_seed.find("seed: 713"), 9, "seed: 714");
+    auto two_stages = alea::io::parse_config(integration_system + "qmc:\n" + integration_vmc + integration_vmc);
+    auto one_stage = alea::io::parse_config(system_next_seed + "qmc:\n" + integration_vmc);
+    REQUIRE(one_stage.seed == two_stages.seed + 1);
+    auto a = App(two_stages).build_drivers();
+    auto b = App(one_stage).build_drivers();
+    REQUIRE(a.ensembles.size() == 2);
+    REQUIRE(b.ensembles.size() == 1);
+    const auto& wa = a.ensembles[1]->walkers();
+    const auto& wb = b.ensembles[0]->walkers();
+    REQUIRE(wa.size() == wb.size());
+    bool all_equal = true;
+    for (std::size_t w = 0; w < wa.size(); ++w)
+        all_equal = all_equal && wa[w].positions()[0] == wb[w].positions()[0];
+    CHECK_FALSE(all_equal);
 }
 
 TEST_CASE("build_dmc_config carries the branch cutoff scheme and alpha", "[app]") {

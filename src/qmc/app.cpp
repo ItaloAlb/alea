@@ -31,6 +31,7 @@
 #include "population/walker_ensemble.h"
 #include "population/walker_set.h"
 #include "qmc/dmc.h"
+#include "qmc/stage_seed.h"
 #include "pimc/pimc.h"
 #include "builders/hamiltonian_builders.h"
 #include "builders/action_builders.h"
@@ -790,14 +791,17 @@ DriverPack App::build_drivers(const std::filesystem::path& checkpoint_dir) {
     const PairPartners partners = pairing_partners(cfg_, groups, cell);
 
     // ── Optimizer drivers ──────────────────────────────────────────────────
-    for (const io::OptimizerSpec& spec : cfg_.optimizers) {
+    // Each optimizer stage has its own hashed stage seed (stage_seed.h).
+    for (std::size_t oi = 0; oi < cfg_.optimizers.size(); ++oi) {
+        const io::OptimizerSpec& spec = cfg_.optimizers[oi];
         const std::size_t nw = static_cast<std::size_t>(spec.samples);
+        const std::uint64_t stage_seed = optimizer_stage_seed(cfg_.seed, oi);
 
         auto ensemble = std::make_shared<WalkerEnsemble>(nw, groups, dim, cell);
-        initialize_positions(*ensemble, cfg_.lattice.L, cfg_.seed, at_origin, cell,
+        initialize_positions(*ensemble, cfg_.lattice.L, stage_seed, at_origin, cell,
                              anchors.pos, anchors.jitter, partners);
 
-        OptimizeConfig opt_cfg = build_optimize_config(spec, cfg_.seed);
+        OptimizeConfig opt_cfg = build_optimize_config(spec, stage_seed);
         pack.drivers.push_back(std::make_unique<LinearOptimize>(
             std::move(opt_cfg), *ensemble, *pack.psi, *pack.hamiltonian));
         pack.ensembles.push_back(std::move(ensemble));
@@ -836,13 +840,14 @@ DriverPack App::build_drivers(const std::filesystem::path& checkpoint_dir) {
             ordinals[stage.index] = ordinal;
         }, sampling_order[ordinal]);
     }
-    // Mixed/PIMC initializers are indexed by sampling order, not optimizer count,
-    // so removing optimizers from a snapshot cannot change a replay's streams.
-    // Every sampling stage gets its own stage seed, and its samplers hash their
-    // streams from it, so two VMC or DMC stages of one run (e.g. a time-step
-    // series) never share random numbers.
+    // Every sampling stage gets its own stage seed, hashed from the project
+    // seed and the stage's place among the sampling stages (stage_seed.h), and
+    // its samplers hash their streams from it: two stages of one run (e.g. a
+    // time-step series) and stages of runs with different seeds never share
+    // random numbers, and dropping the optimizers from a snapshot leaves a
+    // replay's sampling streams unchanged.
     auto sampling_seed = [&](std::size_t ordinal) {
-        return cfg_.seed + (cfg_.pimc.empty() ? pack.drivers.size() : ordinal) + 1;
+        return sampling_stage_seed(cfg_.seed, ordinal);
     };
 
     // ── VMC / DMC drivers ─────────────────────────────────────────────────
