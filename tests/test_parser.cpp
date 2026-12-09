@@ -580,6 +580,52 @@ TEST_CASE("parse_config reads an hfd term and requires every key", "[parser][hfd
     CHECK_THROWS(parse_config(extra));
 }
 
+TEST_CASE("parse_config reads rigid_charges and point_dipoles terms in document order",
+          "[parser][composite_pair]") {
+    auto c = parse_config(
+        "hamiltonian:\n  terms:\n"
+        "    - type: rigid_charges\n"
+        "      epsilon: 4.5\n"
+        "      groups:\n"
+        "        up:   [[-1.0,  1.0], [1.0, 0.0]]\n"
+        "        down: [[ 1.0,  0.0], [-1.0, -1.0]]\n"
+        "    - { type: point_dipoles, epsilon: 2.0, groups: { up: -1.0, down: 1.0 } }\n");
+    REQUIRE(c.rigid_charges.size() == 1);
+    const auto& r = c.rigid_charges[0];
+    CHECK(r.epsilon == 4.5);
+    REQUIRE(r.groups.size() == 2);
+    CHECK(r.groups[0].first == "up");
+    CHECK(r.groups[1].first == "down");
+    REQUIRE(r.groups[0].second.size() == 2);
+    CHECK(r.groups[0].second[0].charge == -1.0);
+    CHECK(r.groups[0].second[0].height == 1.0);
+    CHECK(r.groups[1].second[1].charge == -1.0);
+    CHECK(r.groups[1].second[1].height == -1.0);
+    REQUIRE(c.point_dipoles.size() == 1);
+    const auto& p = c.point_dipoles[0];
+    CHECK(p.epsilon == 2.0);
+    REQUIRE(p.groups.size() == 2);
+    CHECK(p.groups[0] == std::pair<std::string, double>{"up", -1.0});
+    CHECK(p.groups[1] == std::pair<std::string, double>{"down", 1.0});
+    CHECK(c.inverse_powers.empty());
+
+    // No defaults, no unknown keys, and malformed groups are refused.
+    using Catch::Matchers::ContainsSubstring;
+    auto term = [](const std::string& body) {
+        return parse_config("hamiltonian:\n  terms:\n    - " + body + "\n");
+    };
+    CHECK_THROWS_WITH(term("{ type: rigid_charges, groups: { up: [[1, 0], [-1, 1]] } }"),
+                      ContainsSubstring("`epsilon`"));
+    CHECK_THROWS_WITH(term("{ type: point_dipoles, epsilon: 1 }"), ContainsSubstring("`groups`"));
+    CHECK_THROWS(term("{ type: point_dipoles, epsilon: 1, groups: { up: 1 }, z_offset: 1 }"));
+    CHECK_THROWS(term("{ type: rigid_charges, epsilon: 1, groups: [up, down] }"));
+    CHECK_THROWS(term("{ type: rigid_charges, epsilon: 1, groups: { up: [] } }"));
+    CHECK_THROWS_WITH(term("{ type: rigid_charges, epsilon: 1, groups: { up: [[1, 0, 2]] } }"),
+                      ContainsSubstring("[charge, height]"));
+    CHECK_THROWS_WITH(term("{ type: point_dipoles, epsilon: 1, groups: { up: [1, 0] } }"),
+                      ContainsSubstring("one number"));
+}
+
 TEST_CASE("parse_config reads a zero_energy jastrow and refuses keys it does not use",
           "[parser][zero_energy]") {
     auto c = parse_config(

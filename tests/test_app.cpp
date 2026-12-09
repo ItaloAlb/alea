@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "hamiltonian/composite_pair.h"
 #include "hamiltonian/ewald_term.h"
 #include "hamiltonian/hfd.h"
 #include "hamiltonian/moire.h"
@@ -1348,6 +1349,59 @@ hamiltonian:
     REQUIRE(term != nullptr);
     CHECK(term->pair_value(2.963) == Catch::Approx(-10.9480023632594).epsilon(1e-12));
     CHECK(term->tail_energy() == Catch::Approx(-49.8070424167).epsilon(1e-9));
+}
+
+TEST_CASE("rigid_charges and point_dipoles read their heights from the groups' planes",
+          "[app][composite_pair]") {
+    // The e–h–e trilayer at d = 1 with ↑ at z = +1/2 and ↓ at z = −1/2.  The
+    // rigid charges sit at the group's z plus their own height, so the
+    // electron of ↑ is at +1, the shared holes at 0 and the electron of ↓ at
+    // −1; the point dipoles sit at the groups' z.
+    for (const bool periodic : {false, true}) {
+        INFO((periodic ? "periodic" : "open"));
+        const std::string lattice = periodic
+            ? "{ type: periodic, dimension: 2, shape: hexagonal, L: 8.0 }"
+            : "{ type: open, dimension: 2, L: 1.0 }";
+        const auto cfg = alea::io::parse_config(R"(
+system:
+  lattice: )" + lattice + R"(
+  particles:
+    - { name: up, group: up, type: bosons, mass: 1.0, charge: 0, up: 3, down: 0, z: 0.5 }
+    - { name: down, group: down, type: bosons, mass: 1.0, charge: 0, up: 2, down: 0, z: -0.5 }
+hamiltonian:
+  terms:
+    - type: rigid_charges
+      epsilon: 1.0
+      groups:
+        up:   [[-1.0, 0.5], [1.0, -0.5]]
+        down: [[ 1.0, 0.5], [-1.0, -0.5]]
+    - { type: point_dipoles, epsilon: 1.0, groups: { up: -1.0, down: 1.0 } }
+)");
+        const auto groups = build_groups(cfg);
+        const alea::SimulationCell cell = alea::build_cell(cfg, 5);
+        const auto ham = build_hamiltonian(cfg, groups, cell);
+        const alea::CompositePairTerm* rigid = nullptr;
+        const alea::CompositePairTerm* dipoles = nullptr;
+        for (const auto& c : ham.components())
+            if (const auto* t = dynamic_cast<const alea::CompositePairTerm*>(c.get()))
+                (t->name() == "rigid_charges" ? rigid : dipoles) = t;
+        REQUIRE(rigid != nullptr);
+        REQUIRE(dipoles != nullptr);
+        CHECK(dipoles->name() == "point_dipoles");
+        for (const auto& c : ham.components()) CHECK(c->name() != "ewald");
+        // Channels (↑↑, ↑↓, ↓↓); the request's numbers.
+        REQUIRE(rigid->channels().size() == 3);
+        CHECK(rigid->pair_value(0, 1.0) == Catch::Approx(2.0 - 2.0 / std::sqrt(2.0)));
+        CHECK(rigid->pair_value(1, 1.0) == Catch::Approx(0.0330).margin(5e-5));
+        CHECK(rigid->pair_value(1, 1.5) == Catch::Approx(-0.0427).margin(5e-5));
+        CHECK(rigid->coulomb_cusp_residue(groups[0], groups[1]) == 1.0);
+        REQUIRE(dipoles->channels().size() == 3);
+        CHECK(dipoles->pair_value(1, 2.0) == Catch::Approx(-0.0358).margin(5e-5));
+        CHECK(dipoles->power_law_core(groups[0], groups[0]).exponent == 3.0);  // same plane
+        CHECK(dipoles->power_law_core(groups[0], groups[1]).coefficient == 0.0);
+        CHECK((rigid->tail_energy() != 0.0) == periodic);
+        CHECK((dipoles->tail_energy() != 0.0) == periodic);
+    }
 }
 
 TEST_CASE("a zero_energy jastrow reads its core from the Hamiltonian and its cutoff "

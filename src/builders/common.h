@@ -26,4 +26,7 @@ namespace alea {
                                       const std::string& group_a,
                                       const std::string& group_b);
 
+// The signed height of a group's plane, its particles' `z` (0 with no spec).
+[[nodiscard]] double group_height(const io::Config& cfg, const std::string& group);
+
 }  // namespace alea

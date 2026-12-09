@@ -359,6 +359,30 @@ struct HfdSpec {
     double C6 = 0.0, C8 = 0.0, C10 = 0.0, D = 0.0;
 };
 
+// `type: rigid_charges` — neutral composite particles, each a rigid set of
+// point charges at fixed heights (hamiltonian/composite_pair.h):
+// v_AB(r) = Σ_{i∈A, j∈B} q_i q_j / (ε √(r² + (z_i − z_j)²)).  One term covers
+// every pair of the listed groups, a group with itself included.  A height is
+// relative to the group's own `z`.  `epsilon` and `groups` are required.
+struct RigidChargesSpec {
+    struct Constituent {
+        double charge = 0.0;
+        double height = 0.0;
+    };
+    double epsilon = 0.0;
+    std::vector<std::pair<std::string, std::vector<Constituent>>> groups;  // document order
+};
+
+// `type: point_dipoles` — point dipoles p (signed, along z) at the height of
+// each group's `z` (hamiltonian/composite_pair.h):
+// v_AB(r) = (p_A p_B / ε)(r² − 2Δz²)/(r² + Δz²)^{5/2}.  One term covers every
+// pair of the listed groups, a group with itself included.  `epsilon` and
+// `groups` are required.
+struct PointDipolesSpec {
+    double epsilon = 0.0;
+    std::vector<std::pair<std::string, double>> groups;  // {group, p}, document order
+};
+
 // Screened Coulomb for an arbitrary multilayer dielectric stack, evaluated by the
 // fast-screened-coulomb library (ETM method, Cavalcante PRB 97, 125427 (2018)).
 // Each term self-contains the whole stack (per-layer ε + interface positions) and
@@ -735,6 +759,8 @@ struct Config {
     std::vector<ScreenedCoulombSpec> screened;
     std::vector<InversePowerSpec> inverse_powers;
     std::vector<HfdSpec>      hfds;
+    std::vector<RigidChargesSpec> rigid_charges;
+    std::vector<PointDipolesSpec> point_dipoles;
     std::vector<MoireSpec>    moires;
     std::vector<HarmonicTrapSpec> traps;
     // Uniform fields along z (2-D, open cells), via a vector potential in the

@@ -474,6 +474,10 @@ Hamiltonian build_hamiltonian(const io::Config& cfg,
     for (const io::InversePowerSpec& s : cfg.inverse_powers)
         h.add_component(build_component(s, ctx));
     for (const io::HfdSpec& s : cfg.hfds) h.add_component(build_component(s, ctx));
+    for (const io::RigidChargesSpec& s : cfg.rigid_charges)
+        h.add_component(build_component(s, ctx));
+    for (const io::PointDipolesSpec& s : cfg.point_dipoles)
+        h.add_component(build_component(s, ctx));
     for (const io::MoireSpec& m : cfg.moires) h.add_component(build_component(m, ctx));
     return h;
 }
@@ -648,7 +652,8 @@ GrandCanonicalStage build_grand_canonical_stage(const io::Config& cfg, const io:
             missing += (missing.empty() ? "" : ", ") + component->name();
     if (!missing.empty())
         throw std::runtime_error("pimc: grand_canonical: no bead energy for " + missing +
-                                 " (implemented: moire, inverse_power, hfd, harmonic_trap and the "
+                                 " (implemented: moire, inverse_power, hfd, rigid_charges, "
+                                 "point_dipoles, harmonic_trap and the "
                                  "pair coulomb term; the periodic Ewald term carries an "
                                  "N-dependent background)");
     const Action worm_action = build_action(capacity, groups, ham, dim);
