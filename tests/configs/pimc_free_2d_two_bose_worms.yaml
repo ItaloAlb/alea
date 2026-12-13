@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: 2026 The Alea Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Two groups of two free bosons in a periodic square cell, each group with its
+# own canonical worm: the per-group winding estimator in a worm run, where it
+# measures closed paths only (the ratio <O [closed]> / <[closed]>).  The groups
+# are identical and do not interact, so T^{AA} = T^{BB} and T^{AB} = 0.
+project:
+  name: pimc_free_2d_two_bose_worms
+  seed: 97531
+
+system:
+  lattice: { type: periodic, dimension: 2, L: 4.0 }
+  particles:
+    - { name: a, group: A, type: bosons, mass: 1.0, charge: 0, up: 2, down: 0 }
+    - { name: b, group: B, type: bosons, mass: 1.0, charge: 0, up: 2, down: 0 }
+
+hamiltonian:
+  terms: []
+
+qmc:
+  - method: pimc
+    threads: 2
+    samples: 16
+    time_step: 0.0625
+    beta: 2.0
+    equilibration_blocks: 40
+    accumulation_blocks: 300
+    steps_per_block: 20
+    sub_steps: 10
+    moves:
+      - bisection: { levels: 4, weight: 2.0 }
+      - centroid:  { step: 0.3, weight: 1.0 }
+      - worm: { group: A, max_length: 8, swap_length: 6, weight: 1.0 }
+      - worm: { group: B, max_length: 8, swap_length: 6, weight: 1.0 }
+    energy: thermodynamic
+    estimators:
+      - { type: group_winding, n_max: 4 }

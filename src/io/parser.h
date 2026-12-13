@@ -515,12 +515,22 @@ struct DensityMatrixSpec {
     int         every  = 1;
 };
 
+// `type: group_winding` — the winding numbers of each particle group in a PIMC
+// stage (estimators/group_winding.h): the tensors ⟨W_g W_h⟩/N, the
+// lattice-basis n2_gh, and the joint histograms of the integer windings of each
+// pair of groups up to |n| ≤ n_max.  `groups` empty: every group.
+struct GroupWindingSpec {
+    std::string name;
+    std::vector<std::string> groups;
+    int n_max = 10;
+};
+
 // One entry of an `estimators:` list; build_estimators turns item i into
 // estimator i.
 using EstimatorItem =
     std::variant<GofrSpec, DensitySpec, StructureFactorSpec, CollectiveDensitySpec,
                  ElectronHoleProximitySpec, MomentumDistributionSpec, BraggSpec,
-                 BondOrderSpec, DensityMatrixSpec>;
+                 BondOrderSpec, DensityMatrixSpec, GroupWindingSpec>;
 
 // Sampling keys shared by every Monte Carlo run under qmc:, with the SAME
 // meaning in every method that reads them — one parser (parse_run_keys), so a

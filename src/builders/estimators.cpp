@@ -16,6 +16,7 @@
 #include "estimators/density.h"
 #include "estimators/density_matrix.h"
 #include "estimators/electron_hole_proximity.h"
+#include "estimators/group_winding.h"
 #include "estimators/momentum_distribution.h"
 #include "estimators/pair_correlation.h"
 #include "estimators/structure_factor.h"
@@ -136,6 +137,17 @@ std::unique_ptr<Estimator> build_estimator(const io::DensityMatrixSpec& spec,
     return labelled(std::make_unique<DensityMatrix>(ctx.groups, spec.groups, spec.pairs,
                                                     spec.rmax, spec.n_bins, spec.every,
                                                     ctx.cell, ctx.dim),
+                    spec.name);
+}
+
+// Whole closed paths: the windings of each group exist only in PIMC.
+std::unique_ptr<Estimator> build_estimator(const io::GroupWindingSpec& spec,
+                                           const EstimatorContext& ctx) {
+    if (ctx.sampler != Sampler::pimc)
+        throw std::runtime_error(
+            "group_winding is a PIMC-only estimator: winding numbers belong to closed "
+            "imaginary-time paths, which VMC and DMC do not have");
+    return labelled(std::make_unique<GroupWinding>(ctx.groups, spec.groups, ctx.cell, spec.n_max),
                     spec.name);
 }
 

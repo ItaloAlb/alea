@@ -334,6 +334,21 @@ target_include_directories(test_composite_pair PRIVATE ${SRC_DIR})
 target_link_libraries(test_composite_pair PRIVATE Catch2::Catch2WithMain)
 target_compile_options(test_composite_pair PRIVATE -Wall -Wextra -Wpedantic -fopenmp-simd)
 
+add_executable(test_group_winding
+    test_group_winding.cpp
+    ${SRC_DIR}/estimators/group_winding.cpp
+    ${SRC_DIR}/pimc/path_set.cpp
+    ${SRC_DIR}/numerics/statistics.cpp
+    ${SRC_DIR}/population/particle_batch.cpp
+    ${SRC_DIR}/population/walker_set.cpp
+    ${SRC_DIR}/population/walker.cpp
+    ${SRC_DIR}/population/batched_distance_table.cpp
+    ${SRC_DIR}/population/simulation_cell.cpp
+)
+target_include_directories(test_group_winding PRIVATE ${SRC_DIR})
+target_link_libraries(test_group_winding PRIVATE Catch2::Catch2WithMain)
+target_compile_options(test_group_winding PRIVATE -Wall -Wextra -Wpedantic -fopenmp-simd)
+
 add_executable(test_long_range_breakup
     test_long_range_breakup.cpp
     ${SRC_DIR}/numerics/long_range_breakup.cpp
@@ -737,6 +752,7 @@ set(APP_SOURCES
     ${SRC_DIR}/estimators/bragg_order.cpp
     ${SRC_DIR}/qmc/cost_function.cpp
     ${SRC_DIR}/estimators/bond_order.cpp
+    ${SRC_DIR}/estimators/group_winding.cpp
     ${SRC_DIR}/qmc/dmc.cpp
     ${SRC_DIR}/qmc/forward_walking.cpp
     ${SRC_DIR}/qmc/population_control.cpp
@@ -1128,6 +1144,7 @@ add_executable(test_estimator_builders
     ${SRC_DIR}/wavefunction/wavefunction_component.cpp
     ${SRC_DIR}/estimators/bragg_order.cpp
     ${SRC_DIR}/estimators/bond_order.cpp
+    ${SRC_DIR}/estimators/group_winding.cpp
     ${SRC_DIR}/estimators/pair_correlation.cpp
     ${SRC_DIR}/estimators/collective_density.cpp
     ${SRC_DIR}/estimators/density.cpp
@@ -1423,6 +1440,7 @@ catch_discover_tests(test_finite_grid_pair)
 catch_discover_tests(test_inverse_power)
 catch_discover_tests(test_hfd)
 catch_discover_tests(test_composite_pair)
+catch_discover_tests(test_group_winding)
 catch_discover_tests(test_zero_energy_jastrow)
 catch_discover_tests(test_nosanow_jastrow)
 catch_discover_tests(test_long_range_breakup)

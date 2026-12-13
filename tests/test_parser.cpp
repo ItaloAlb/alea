@@ -932,6 +932,36 @@ TEST_CASE("parse_config reads opt-in estimators under a driver", "[parser]") {
     CHECK(g->n_bins == 200);
 }
 
+TEST_CASE("parse_config reads a group_winding estimator, with groups and n_max optional",
+          "[parser][group_winding]") {
+    auto c = parse_config(
+        "qmc:\n"
+        "  - method: pimc\n"
+        "    beta: 1.0\n"
+        "    time_step: 0.1\n"
+        "    estimators:\n"
+        "      - { type: group_winding, name: w, groups: [up, down], n_max: 6 }\n"
+        "      - { type: group_winding }\n");
+    REQUIRE(c.pimc.size() == 1);
+    REQUIRE(c.pimc[0].estimators.size() == 2);
+    const auto* a = std::get_if<alea::io::GroupWindingSpec>(&c.pimc[0].estimators[0]);
+    const auto* b = std::get_if<alea::io::GroupWindingSpec>(&c.pimc[0].estimators[1]);
+    REQUIRE(a != nullptr);
+    REQUIRE(b != nullptr);
+    CHECK(a->name == "w");
+    CHECK(a->groups == std::vector<std::string>{"up", "down"});
+    CHECK(a->n_max == 6);
+    CHECK(b->groups.empty());
+    CHECK(b->n_max == 10);
+    using Catch::Matchers::ContainsSubstring;
+    const std::string stage = "qmc:\n  - method: pimc\n    beta: 1.0\n    time_step: 0.1\n"
+                              "    estimators:\n";
+    CHECK_THROWS_WITH(parse_config(stage + "      - { type: group_winding, n_bins: 4 }\n"),
+                      ContainsSubstring("n_bins"));
+    CHECK_THROWS_WITH(parse_config(stage + "      - { type: group_winding, groups: up }\n"),
+                      ContainsSubstring("groups must be a list"));
+}
+
 TEST_CASE("parse_config reads a collective_density estimator with terms",
           "[parser]") {
     auto c = parse_config(

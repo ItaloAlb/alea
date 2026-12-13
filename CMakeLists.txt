@@ -143,6 +143,7 @@ set(SOURCES
     src/estimators/structure_factor.cpp
     src/estimators/bragg_order.cpp
     src/estimators/bond_order.cpp
+    src/estimators/group_winding.cpp
     src/hamiltonian/coulomb.cpp
     src/hamiltonian/ewald_term.cpp
     src/hamiltonian/hamiltonian.cpp

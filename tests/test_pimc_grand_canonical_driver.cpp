@@ -296,6 +296,11 @@ TEST_CASE("A grand-canonical stage refuses what it cannot sample", "[pimc][grand
     worm_of(cfg).grand_canonical->insertion_width = 0.5;
     alea::App app(cfg);
     CHECK_THROWS_WITH(app.build_drivers(), ContainsSubstring("remove `insertion_width`"));
+    // Per-group windings measure whole closed paths: canonical stages only.
+    alea::io::Config winding = load("pimc_gc_moire_dipoles.yaml");
+    winding.pimc.front().estimators.push_back(alea::io::GroupWindingSpec{});
+    alea::App winding_app(winding);
+    CHECK_THROWS_WITH(winding_app.build_drivers(), ContainsSubstring("measures whole paths"));
 }
 
 // -- Path checkpoints of a grand-canonical run (version 2) -------------------

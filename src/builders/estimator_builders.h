@@ -65,6 +65,9 @@ struct EstimatorContext {
     const io::BondOrderSpec& spec, const EstimatorContext& ctx);
 [[nodiscard]] std::unique_ptr<Estimator> build_estimator(
     const io::DensityMatrixSpec& spec, const EstimatorContext& ctx);
+// PIMC only: the windings of each group of a closed path.
+[[nodiscard]] std::unique_ptr<Estimator> build_estimator(
+    const io::GroupWindingSpec& spec, const EstimatorContext& ctx);
 
 // One stage's `estimators:` list, item i → estimator i, labelled so that no
 // two instances write the same result keys.

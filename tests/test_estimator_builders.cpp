@@ -229,6 +229,22 @@ TEST_CASE("every estimator kind builds its estimator from its spec", "[estimator
           "density_matrix");
 }
 
+TEST_CASE("group_winding is built for PIMC and refused in VMC and DMC, which have no paths",
+          "[estimator_builders][group_winding]") {
+    const System periodic(square_cell());
+    const io::GroupWindingSpec spec{{}, {"e", "h"}, 3};
+    auto est = build_estimator(spec, periodic.context(Sampler::pimc));
+    CHECK(est->type() == "group_winding");
+    CHECK(est->measures_paths());
+    CHECK(est->output_namespaces() == std::vector<std::string>{"group_winding"});
+    for (Sampler sampler : {Sampler::vmc, Sampler::dmc})
+        CHECK_THROWS_WITH(build_estimator(spec, periodic.context(sampler)),
+                          ContainsSubstring("PIMC-only"));
+    const System open(open_cell());
+    CHECK_THROWS_WITH(build_estimator(spec, open.context(Sampler::pimc)),
+                      ContainsSubstring("periodic"));
+}
+
 TEST_CASE("density_matrix is built for VMC and DMC and refused in PIMC, which has no psi_T",
           "[estimator_builders][density_matrix]") {
     const System s(open_cell());
