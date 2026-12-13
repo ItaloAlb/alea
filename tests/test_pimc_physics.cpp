@@ -292,3 +292,160 @@ TEST_CASE("PIMC free particle in a hexagonal cell: Cartesian winding tensor",
     CHECK(has(r.scalars, "winding_tensor_xy_error"));
     CHECK(has(r.series, "acc_block_winding_tensor_yy"));
 }
+
+namespace {
+
+const std::vector<double>& result_series(const alea::RunResult& r, const std::string& key) {
+    for (const auto& [name, values] : r.series)
+        if (name == key) return values;
+    FAIL("no series " << key);
+    static const std::vector<double> none;
+    return none;
+}
+
+// Σ_{g,h} T^{gh} from the group_winding block series, laid out as the driver's
+// acc_block_winding_tensor_<c> (xx, xy, yy): T^{hg}_{ij} = T^{gh}_{ji}, so a pair
+// g < h adds its ij and ji elements.  `suffix`: "_blocks" or "_numerator_blocks".
+std::vector<std::vector<double>> summed_group_blocks(const alea::RunResult& r,
+                                                     const std::string& suffix) {
+    const std::string p = "group_winding_tensor_";
+    const auto& aa_xx = result_series(r, p + "A_A_xx" + suffix);
+    std::vector<std::vector<double>> sum(3, std::vector<double>(aa_xx.size(), 0.0));
+    const auto add = [&](std::size_t c, const std::string& key) {
+        const auto& s = result_series(r, p + key + suffix);
+        for (std::size_t b = 0; b < s.size(); ++b) sum[c][b] += s[b];
+    };
+    for (const std::string g : {"A_A", "B_B"}) {
+        add(0, g + "_xx");
+        add(1, g + "_xy");
+        add(2, g + "_yy");
+    }
+    add(0, "A_B_xx"); add(0, "A_B_xx");
+    add(1, "A_B_xy"); add(1, "A_B_yx");
+    add(2, "A_B_yy"); add(2, "A_B_yy");
+    return sum;
+}
+
+double result_value(const alea::RunResult& r, const std::string& key) {
+    const auto& s = result_series(r, key);
+    REQUIRE(s.size() == 1);
+    return s.front();
+}
+
+}  // namespace
+
+TEST_CASE("group windings of two independent free particles: exact blocks, zero drag, "
+          "product histogram, and the total on the same paths",
+          "[pimc][physics][winding][group_winding]") {
+    // pimc_free_2d_hex_two_groups.yaml: one free particle per group in the
+    // hexagonal cell of the test above (N = 2 in all), so each diagonal block
+    // is half the one-particle tensor and the cross block is zero.
+    const double t_exact = 0.79289320151651 / 2.0;
+    const double n2_exact = 2.0 * 0.06607443345970919 / 4.0;
+    const std::string path = std::string(ALEA_CONFIG_DIR) + "/pimc_free_2d_hex_two_groups.yaml";
+    alea::App app(alea::io::parse_config_file(path));
+    alea::DriverPack pack = app.build_drivers();
+    REQUIRE(pack.drivers.size() == 1);
+    auto* pimc = dynamic_cast<alea::Pimc*>(pack.drivers[0].get());
+    REQUIRE(pimc != nullptr);
+    pimc->run();
+    const alea::RunResult r = pimc->run_result();
+    INFO("summary: " << pimc->summary());
+    const auto check = [&](const std::string& key, double exact, double floor) {
+        const double v = result_value(r, key), e = result_value(r, key + "_error");
+        INFO(key << " = " << v << " +/- " << e << "  exact " << exact);
+        CHECK(std::abs(v - exact) <= 4.0 * e + 1e-3);
+        CHECK(e < floor);
+    };
+    for (const std::string g : {"A_A", "B_B"}) {
+        check("group_winding_tensor_" + g + "_xx", t_exact, t_exact / 10.0);
+        check("group_winding_tensor_" + g + "_yy", t_exact, t_exact / 10.0);
+        check("group_winding_tensor_" + g + "_xy", 0.0, t_exact / 10.0);
+        check("group_winding_n2_" + g, n2_exact, n2_exact / 5.0);
+    }
+    for (const std::string c : {"xx", "xy", "yx", "yy"})
+        check("group_winding_tensor_A_B_" + c, 0.0, t_exact / 10.0);
+    check("group_winding_n2_A_B", 0.0, n2_exact / 5.0);
+
+    // P(i, j) = p(i) p(j) along each cell vector, and pooled: the marginal of
+    // either integer component, p(i) ~ Σ_j exp(-|i a1 + j a2|^2 / (2 beta)) =
+    // Σ_j exp(-4 (i^2 + j^2 + i j)).
+    const int n_max = 4, B = 2 * n_max + 1;
+    std::vector<double> p(B, 0.0);
+    double z = 0.0;
+    for (int i = -n_max; i <= n_max; ++i) {
+        for (int j = -12; j <= 12; ++j) p[i + n_max] += std::exp(-4.0 * (i * i + j * j + i * j));
+        z += p[i + n_max];
+    }
+    for (double& v : p) v /= z;
+    for (const std::string which : {"", "_a1", "_a2"}) {
+        const std::string key = "group_winding_histogram_A_B" + which;
+        const auto& hist = result_series(r, key);
+        const auto& err = result_series(r, key + "_error");
+        REQUIRE(hist.size() == static_cast<std::size_t>(B * B));
+        double total = 0.0;
+        for (double v : hist) total += v;
+        CHECK(total == Catch::Approx(1.0).margin(1e-12));  // nothing beyond n_max
+        for (const auto [i, j] : {std::pair{0, 0}, {1, 0}, {0, 1}, {1, 1}, {1, -1}, {-1, 0}}) {
+            const std::size_t bin = static_cast<std::size_t>((i + n_max) * B + j + n_max);
+            const double exact = p[i + n_max] * p[j + n_max];
+            INFO(key << " (" << i << ", " << j << "): " << hist[bin] << " +/- " << err[bin]
+                     << "  exact " << exact);
+            CHECK(std::abs(hist[bin] - exact) <= 4.0 * err[bin] + 1e-3);
+        }
+    }
+
+    // On the same paths, Σ_{g,h} T^{gh} is the driver's total, block by block.
+    const auto sum = summed_group_blocks(r, "_blocks");
+    for (std::size_t c = 0; c < 3; ++c) {
+        const auto total = pimc->block_winding_tensor(c);
+        REQUIRE(sum[c].size() == total.size());
+        for (std::size_t b = 0; b < total.size(); ++b)
+            REQUIRE(sum[c][b] == Catch::Approx(total[b]).margin(1e-12));
+    }
+}
+
+TEST_CASE("group windings in a run with one worm per group measure closed paths only",
+          "[pimc][physics][winding][group_winding][worm]") {
+    // pimc_free_2d_two_bose_worms.yaml: two identical groups of free bosons,
+    // one canonical worm each.  The estimator's numerator blocks add up to the
+    // driver's, and its denominator is the driver's closed fraction, block by
+    // block; the two groups agree and do not drag each other.
+    const std::string path = std::string(ALEA_CONFIG_DIR) + "/pimc_free_2d_two_bose_worms.yaml";
+    alea::App app(alea::io::parse_config_file(path));
+    alea::DriverPack pack = app.build_drivers();
+    REQUIRE(pack.drivers.size() == 1);
+    auto* pimc = dynamic_cast<alea::Pimc*>(pack.drivers[0].get());
+    REQUIRE(pimc != nullptr);
+    pimc->run();
+    const alea::RunResult r = pimc->run_result();
+    INFO("summary: " << pimc->summary());
+    const auto sum = summed_group_blocks(r, "_numerator_blocks");
+    for (std::size_t c = 0; c < 3; ++c) {
+        const auto total = pimc->block_winding_tensor(c);
+        REQUIRE(sum[c].size() == total.size());
+        for (std::size_t b = 0; b < total.size(); ++b)
+            REQUIRE(sum[c][b] == Catch::Approx(total[b]).margin(1e-12));
+    }
+    const auto& closed = result_series(r, "group_winding_denominator_blocks");
+    const auto sign = pimc->block_sign();
+    REQUIRE(closed.size() == sign.size());
+    for (std::size_t b = 0; b < sign.size(); ++b)
+        REQUIRE(closed[b] == Catch::Approx(sign[b]).margin(1e-14));
+    CHECK(pimc->closed_fraction() < 0.9);  // the worms were open part of the time
+
+    const auto value = [&](const std::string& key) { return result_value(r, key); };
+    const auto error = [&](const std::string& key) { return result_value(r, key + "_error"); };
+    for (const std::string c : {"xx", "yy"}) {
+        const std::string a = "group_winding_tensor_A_A_" + c, b = "group_winding_tensor_B_B_" + c;
+        INFO(a << " = " << value(a) << " +/- " << error(a) << ", " << b << " = " << value(b)
+               << " +/- " << error(b));
+        CHECK(value(a) > 5.0 * error(a));  // the groups do wind
+        CHECK(std::abs(value(a) - value(b)) <= 4.0 * std::hypot(error(a), error(b)) + 1e-3);
+    }
+    for (const std::string c : {"xx", "xy", "yx", "yy"}) {
+        const std::string key = "group_winding_tensor_A_B_" + c;
+        INFO(key << " = " << value(key) << " +/- " << error(key));
+        CHECK(std::abs(value(key)) <= 4.0 * error(key) + 1e-3);
+    }
+}

@@ -933,18 +933,23 @@ void Pimc::run() {
                     ++e_count;
                     if (closed) {
                         // Every slice of a closed path carries the path's sign.
-                        if (weighted_)
-                            std::fill(weights.begin(), weights.end(), path.permutation_sign());
-                        for (auto& e : ests)
-                            e->accumulate(path, std::span<const double>(weights));
+                        const double sign = weighted_ ? path.permutation_sign() : 1.0;
+                        if (weighted_) std::fill(weights.begin(), weights.end(), sign);
+                        for (auto& e : ests) {
+                            // A path estimator measures the whole path once.
+                            if (e->measures_paths()) e->accumulate_path(path, sign);
+                            else e->accumulate(path, std::span<const double>(weights));
+                        }
                     } else {
                         // Open path: its worm's off-diagonal estimators get
                         // extra-bead samples; every other estimator counts
-                        // the measurement without binning it.
+                        // the measurement without binning it (one measurement
+                        // of the path, or one per slice).
                         const std::size_t owner = worm_of_particle_[path.head().particle];
                         for (std::size_t e = 0; e < ests.size(); ++e) {
                             if (est_worm_[e] != owner) {
-                                ests[e]->skip_measurement(weights.size());
+                                ests[e]->skip_measurement(ests[e]->measures_paths() ? 1
+                                                                                    : weights.size());
                                 continue;
                             }
                             const std::size_t n = ests[e]->open_path_samples();

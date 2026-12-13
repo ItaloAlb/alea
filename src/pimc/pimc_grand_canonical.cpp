@@ -187,6 +187,11 @@ void Pimc::set_sector_estimators(std::vector<std::vector<std::unique_ptr<Estimat
                 throw std::runtime_error("pimc: estimator '" + est->type() + "' measures open "
                                          "paths; a grand-canonical run measures diagonal "
                                          "observables only");
+            // Whole-path estimators (per-group windings) are canonical only:
+            // the sector loop measures slices.
+            if (est->measures_paths())
+                throw std::runtime_error("pimc: estimator '" + est->type() + "' measures whole "
+                                         "paths and is not available in grand-canonical stages");
             // Weight 1 [closed in N], 0 otherwise: the signed-weight mode's
             // ratio of means is then the sector's ratio estimator.
             est->configure_signed_weights();

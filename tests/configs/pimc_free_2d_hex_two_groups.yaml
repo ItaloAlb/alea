@@ -1,0 +1,46 @@
+# SPDX-FileCopyrightText: 2026 The Alea Authors
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Two free distinguishable particles in two groups, in the periodic HEXAGONAL
+# cell of pimc_free_2d_hex_pbc.yaml (a1 = (4, 0), a2 = (2, 2 sqrt 3)): the
+# per-group winding check (estimator group_winding).
+#
+# The particles wind independently, each with P(W) ~ exp(-m |W|^2 / (2 beta)),
+# m = 1, beta = 2, so with N = 2 particles in all:
+#   T^{gg}_xx = T^{gg}_yy = 0.79289320151651 / 2,  T^{gg}_xy = 0,  T^{AB} = 0,
+#   n2_gg = 2 * 0.06607443345970919 / (2 * 2),     n2_AB = 0,
+# and the joint histogram of the integer windings is the product of the
+# marginals, P(i, j) = p(i) p(j), p(i) ~ sum_j exp(-4 (i^2 + j^2 + i j)).
+project:
+  name: pimc_free_2d_hex_two_groups
+  seed: 13579
+
+system:
+  lattice:
+    type: periodic
+    dimension: 2
+    vectors: [[4.0, 0.0], [2.0, 3.4641016151377544]]
+  particles:
+    - { name: a, group: A, type: boltzmannon, mass: 1.0, charge: 0, up: 1, down: 0 }
+    - { name: b, group: B, type: boltzmannon, mass: 1.0, charge: 0, up: 1, down: 0 }
+
+hamiltonian:
+  terms: []
+
+qmc:
+  - method: pimc
+    threads: 2
+    samples: 24
+    time_step: 0.0625
+    beta: 2.0
+    equilibration_blocks: 50
+    accumulation_blocks: 400
+    steps_per_block: 20
+    sub_steps: 5
+    moves:
+      - bisection: { levels: 5, weight: 1.0 }
+      - centroid:  { step: 0.3, weight: 1.0 }
+    energy: thermodynamic
+    estimators:
+      - { type: group_winding, n_max: 4 }

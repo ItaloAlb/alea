@@ -25,6 +25,7 @@ namespace alea {
 
 struct RunResult;
 class TrialWavefunction;
+class PathSet;
 
 // Abstract base for per-block Monte Carlo estimators other than the always-on
 // local energy.
@@ -98,6 +99,17 @@ public:
     }
     virtual void accumulate_open(std::span<const double>, std::span<const double>) {
         throw std::logic_error("estimator '" + type() + "' does not measure open paths");
+    }
+    // Path estimators (PIMC only): observables of a whole closed path, its
+    // links and permutation cycles rather than its slices one by one (e.g.
+    // winding numbers).  The PIMC driver calls accumulate_path once per
+    // measurement of a closed path, with the path's sign as the weight (1
+    // without a sign), instead of accumulate; a measurement on an open path is
+    // one skipped measurement, skip_measurement(1).  VMC and DMC have no paths,
+    // so the builders refuse such kinds there.
+    [[nodiscard]] virtual bool measures_paths() const noexcept { return false; }
+    virtual void accumulate_path(const PathSet&, double /*weight*/) {
+        throw std::logic_error("estimator '" + type() + "' does not measure whole paths");
     }
 
     // Estimators of ψ_T ratios at virtual configurations (the density

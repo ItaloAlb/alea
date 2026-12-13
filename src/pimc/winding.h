@@ -36,9 +36,11 @@
 //    rho_s / rho = m tr(T) / (d beta).  A C3- or C4-symmetric fluid has
 //    T_xx = T_yy and T_xy = 0; the projection on a unit vector u is u^T T u.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <span>
+#include <stdexcept>
 
 #include "pimc/path_set.h"
 #include "population/simulation_cell.h"
@@ -65,8 +67,9 @@ inline void winding_tensor_indices(std::size_t c, std::size_t& a, std::size_t& b
 
 namespace detail {
 
-// Calls fn(f) with the fractional winding f[0, dim) of every closed loop of
-// a periodic path.
+// Calls fn(p, f) with a particle p of every closed loop of a periodic path
+// (the cycle leader, or the ring's particle) and the loop's fractional
+// winding f[0, dim).
 template <class Fn>
 void for_each_loop_winding(const PathSet& path, Fn&& fn) {
     const std::size_t M   = path.num_slices();
@@ -91,7 +94,7 @@ void for_each_loop_winding(const PathSet& path, Fn&& fn) {
                 p = path.next_particle(p);
             } while (p != leader);
             path.cell().fractional(sum, f);
-            fn(static_cast<const double*>(f));
+            fn(leader, static_cast<const double*>(f));
         }
         return;
     }
@@ -105,7 +108,7 @@ void for_each_loop_winding(const PathSet& path, Fn&& fn) {
             for (std::size_t i = 0; i < dim; ++i) sum[i] += del[i];
         }
         path.cell().fractional(sum, f);
-        fn(static_cast<const double*>(f));
+        fn(p, static_cast<const double*>(f));
     }
 }
 
@@ -127,7 +130,7 @@ inline double winding_measure(const PathSet& path, double* tensor) {
     const std::span<const double> a = path.cell().vectors();   // [i * dim + d]
     double n_total[SimulationCell::kMaxDim] = {};   // lattice basis, unrounded [i]
     double W[SimulationCell::kMaxDim] = {};         // Cartesian total [d]
-    detail::for_each_loop_winding(path, [&](const double* f) {
+    detail::for_each_loop_winding(path, [&](std::size_t, const double* f) {
         for (std::size_t i = 0; i < dim; ++i) {
             n_total[i] += f[i];
             const double n = std::nearbyint(f[i]);
@@ -155,6 +158,43 @@ inline double winding2_of(const PathSet& path) {
 }
 inline void winding_tensor_of(const PathSet& path, double* tensor) {
     (void)winding_measure(path, tensor);
+}
+
+// The winding of each particle group, W_g = Σ_{c ∈ g} W_c, over the closed
+// loops c of the groups' particles.  A loop belongs to the group of its
+// particles: exchange (permutation moves, worms) happens within an exchange
+// class, which lies inside one group, so a cycle never mixes groups.  Each loop
+// winding is rounded to its exact lattice vector, as winding_measure does for
+// the tensor, so Σ_g W_g is the total W of winding_measure.
+//   group_of_particle [np]: the index of each row's group in [0, n_groups), or
+//     n_groups for a row in no measured group (its loops are skipped).
+//   lattice [n_groups * dim] (out): integer components n_{g,i} of W_g along the
+//     cell vectors a_i (SimulationCell::vectors()).
+//   cartesian [n_groups * dim] (out): W_g in length units.
+// Zero for open cells.  Throws std::logic_error if a cycle mixes groups (an
+// exchange outside a class).  Cost O(N M) min-image links, no allocation.
+inline void group_winding_measure(const PathSet& path,
+                                  std::span<const std::size_t> group_of_particle,
+                                  std::size_t n_groups, std::span<double> lattice,
+                                  std::span<double> cartesian) {
+    const std::size_t dim = path.dim();
+    std::fill(lattice.begin(), lattice.begin() + static_cast<std::ptrdiff_t>(n_groups * dim), 0.0);
+    std::fill(cartesian.begin(), cartesian.begin() + static_cast<std::ptrdiff_t>(n_groups * dim), 0.0);
+    if (!path.cell().is_periodic()) return;
+    const std::span<const double> a = path.cell().vectors();  // [i * dim + d]
+    detail::for_each_loop_winding(path, [&](std::size_t p, const double* f) {
+        const std::size_t g = group_of_particle[p];
+        if (!path.identity_permutation())
+            for (std::size_t q = path.next_particle(p); q != p; q = path.next_particle(q))
+                if (group_of_particle[q] != g)
+                    throw std::logic_error("group winding: a permutation cycle mixes particle groups");
+        if (g >= n_groups) return;
+        for (std::size_t i = 0; i < dim; ++i) {
+            const double n = std::nearbyint(f[i]);
+            lattice[g * dim + i] += n;
+            for (std::size_t d = 0; d < dim; ++d) cartesian[g * dim + d] += n * a[i * dim + d];
+        }
+    });
 }
 
 }  // namespace alea

@@ -273,10 +273,22 @@ EstimatorItem parse_estimator(const YAML::Node& en, const std::string& stage) {
         }
         return s;
     }
+    if (type == "group_winding") {
+        require_keys(en, where, {"type", "name", "groups", "n_max"});
+        GroupWindingSpec s;
+        s.name = name_of();
+        if (en["groups"]) {
+            if (!en["groups"].IsSequence())
+                throw std::runtime_error(where + ": groups must be a list of group names");
+            for (const YAML::Node& g : en["groups"]) s.groups.push_back(g.as<std::string>());
+        }
+        if (en["n_max"]) s.n_max = en["n_max"].as<int>();
+        return s;
+    }
     throw std::runtime_error(stage + " estimator: unknown type '" + type +
                              "' (expected gofr, density, sofk, collective_density, "
                              "electron_hole_proximity, momentum_distribution, bragg, "
-                             "bond_order or density_matrix)");
+                             "bond_order, density_matrix or group_winding)");
 }
 
 std::vector<EstimatorItem> parse_estimators(const YAML::Node& list, const std::string& stage) {
